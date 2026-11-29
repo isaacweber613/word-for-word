@@ -1136,6 +1136,19 @@ class WhisperAccessibilityService : AccessibilityService() {
         Log.i(TAG, if (typed) "Text typed with ACTION_SET_TEXT" else "Fell back to clipboard")
     }
 
+    /**
+     * Puts the words in at the cursor as a keyboard would (Android 13 and later), for boxes that
+     * only listen to the keyboard. [current] is what the box holds now, for the space between words.
+     */
+    private fun typeLikeKeyboard(current: String, text: String): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < 33) return false
+        val connection = inputMethod?.currentInputConnection ?: return false
+        val needsSpace = current.isNotEmpty() && !current.last().isWhitespace() && !text.first().isWhitespace()
+        // Android gives no answer here, so a box that ignores even this keeps the old silence.
+        connection.commitText(if (needsSpace) " $text" else text, 1, null)
+        return true
+    }
+
     private fun showCopiedInstead() {
         showFeedback("Couldn't type here. Copied to clipboard and saved to history", 3000)
         showingPasteFailure = true
@@ -1160,8 +1173,16 @@ class WhisperAccessibilityService : AccessibilityService() {
                 val now = if (isPlaceholder(node)) "" else node.text?.toString().orEmpty()
                 val landed = now.contains(text.trim())
                 Log.i(TAG, "Typed text still in the box a moment later => $landed (textLength=${now.length})")
-                Analytics.track("text_inserted", mapOf("method" to if (landed) "typed" else "typed_dropped"))
-                if (!landed) {
+                // Isaac (2026-11-29): pasting from Gboard works in that box. Gboard puts text in the
+                // way a keyboard types it, which Android 13 and later lets this service do too.
+                val keyed = !landed && typeLikeKeyboard(now, text)
+                Log.i(TAG, if (landed) "No keyboard typing needed" else "Typed like a keyboard => $keyed")
+                Analytics.track("text_inserted", mapOf("method" to when {
+                    landed -> "typed"
+                    keyed -> "keyboard"
+                    else -> "typed_dropped"
+                }))
+                if (!landed && !keyed) {
                     (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
                         .setPrimaryClip(ClipData.newPlainText("Word for Word", text))
                     showCopiedInstead()

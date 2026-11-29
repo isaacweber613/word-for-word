@@ -3,11 +3,13 @@
      keyboard window opens or closes, so the button shows only while you're typing.
      flagReportViewIds exposes box IDs (like WhatsApp's message box), which the
      placeholder check needs so "Message" never gets typed in front of your words.
+     flagInputMethodEditor (Android 13+) lets the service put words in the way a keyboard
+     does, for boxes that drop text set any other way (Grok in X, 2026-11-29).
      canRequestFilterKeyEvents lets the optional keyboard shortcut see key presses; the
      service turns key filtering on only while that shortcut is on. -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeViewFocused|typeWindowsChanged|typeWindowStateChanged"
-    android:accessibilityFlags="flagRetrieveInteractiveWindows|flagReportViewIds"
+    android:accessibilityFlags="flagRetrieveInteractiveWindows|flagReportViewIds|flagInputMethodEditor"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:canRetrieveWindowContent="true"
     android:canRequestFilterKeyEvents="true"
