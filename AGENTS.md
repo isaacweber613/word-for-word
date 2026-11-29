@@ -240,6 +240,13 @@ Paid hours count 1:1 on any model up to $0.15 an hour and faster above it (free 
   you're subscribed." Since 0.9.21 `/v1/usage` also answers `plan` (the subscription's seconds, used, extra
   bought), and Settings shows "8.5 of 10 hours left this month, plus 4 extra hours" under Subscribed, and a
   row "Hours from <name>" with "19.5 of 20 hours left this month" (or "Unlimited") for hours given by link.
+  Shipped 2026-11-29: server Worker 3f9675d2, 0.9.21 on GitHub, then 0.9.22 (versionCode 59, adds the check below)
+  on GitHub, Play internal testing, and closed testing sent for review. Seen on the emulator: "Hours from Nuchem,
+  19.9 of 20 hours left this month".
+- Typed words a box drops (Isaac, 2026-11-29: in the Grok app "it goes nowhere"): 1 s after ACTION_SET_TEXT says yes,
+  the box is read again; if the words aren't there they go to the clipboard with the "Couldn't type here" message
+  (PostHog `text_inserted` method `typed_dropped`). It never pastes them itself, so a slow box can't get two copies.
+  Not reproduced: the Grok app needs the Play Store, which no emulator here has; the cause in Grok is not known.
 - When the free minutes run out, the app offers the subscription first; your own OpenRouter key
   stays an option, not the main suggestion.
 - A yearly plan comes later: "i do want to add it in the future, maybe in 3 months from now."
