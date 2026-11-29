@@ -65,7 +65,7 @@ Implemented in `src/play/.../Billing.kt` (no-op stand-in in `src/github/`).
 
 - Failed transcriptions (legit recordings, not too-short or empty-word answers) keep their audio in History (`filesDir/audio`) with Play, Save, Share, and retry. "Always save audio" (`always_save_audio`) keeps typed audio too; audio deletes with its entry after 24 h unless "Keep history forever" is on.
 - Do not watch text-changed events or send user edits back to the PC.
-- **Dropped-text guard:** 1 s after `ACTION_SET_TEXT` succeeds, the service re-reads the text box; if the text is missing, it copies to the clipboard with "Couldn't type here" (PostHog `typed_dropped`) and never auto-pastes.
+- **Dropped-text guard:** 1 s after `ACTION_SET_TEXT` succeeds, the service re-reads the text box; if the text is missing, it first types it the way a keyboard does (`flagInputMethodEditor`, `commitText`, Android 13+, PostHog `keyboard`; Isaac, 2026-11-29: Gboard's paste works in Grok's box), else copies to the clipboard with "Couldn't type here" (PostHog `typed_dropped`). It never auto-pastes. Grok itself was not reproduced (needs the Play Store).
 
 ## Testing gotchas
 
