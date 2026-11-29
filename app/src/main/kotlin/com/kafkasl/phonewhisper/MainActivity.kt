@@ -231,12 +231,8 @@ class MainActivity : AppCompatActivity() {
         planRow.visibility = if (Billing.available) View.VISIBLE else View.GONE
         root.addView(planRow)
 
-        // Hours someone gave you (Access): everyone gets them by tapping their link; the GitHub builds
-        // can also type the code here. The Play build shows no row (Isaac, 2026-11-24).
-        accessRow = settingsRow("Access code", "") { onAccessTap() }
-        accessRowSub = accessRow.findViewWithTag("subtitle")
-        accessRow.visibility = if (BuildConfig.FLAVOR == "play") View.GONE else View.VISIBLE
-        root.addView(accessRow)
+        // Hours someone gave you (Access) come only from tapping their link; no build has a row to type
+        // the code (Play since 2026-11-24, GitHub builds since Isaac asked on 2026-11-28).
 
         val keyRow = settingsRow("OpenRouter API Key", "Tap to set") { promptApiKey() }
         keyRowSub = keyRow.findViewWithTag("subtitle")
@@ -530,10 +526,7 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private lateinit var accessRow: View
-    private lateinit var accessRowSub: TextView
-
-    /** Shows how a code (typed or from a link) went, then updates the screen. */
+    /** Shows how a code from a tapped link went, then updates the screen. */
     private val accessDone: (Access.Answer) -> Unit = { answer ->
         runOnUiThread {
             if (!isFinishing) {
@@ -556,37 +549,6 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         useAccessLink(intent)
-    }
-
-    private fun onAccessTap() {
-        val done = accessDone
-        if (Access.code(this) != null) {
-            android.app.AlertDialog.Builder(this)
-                .setMessage("Stop using these hours on this phone?")
-                .setPositiveButton("Stop") { _, _ ->
-                    Access.clear(this)
-                    refresh()
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
-        } else {
-            val input = android.widget.EditText(this).apply {
-                hint = "XXXX-XXXX-XXXX"
-                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
-                isSingleLine = true
-            }
-            val box = android.widget.FrameLayout(this).apply {
-                val pad = (20 * resources.displayMetrics.density).toInt()
-                setPadding(pad, pad / 2, pad, 0)
-                addView(input)
-            }
-            android.app.AlertDialog.Builder(this)
-                .setTitle("Access code")
-                .setView(box)
-                .setPositiveButton("Use") { _, _ -> Access.useCode(this, input.text.toString(), done) }
-                .setNegativeButton("Cancel", null)
-                .show()
-        }
     }
 
     private var freeMinutesText = "Optional. Without a key you get free minutes each month"
@@ -913,7 +875,6 @@ class MainActivity : AppCompatActivity() {
                 else -> "10 hours of dictation a month for \$3"
             }
         }
-        accessRowSub.text = if (Access.code(this) == null) "To use hours someone gave you" else "In use"
         keyRowSub.text = if (apiKey.isBlank() && (Access.code(this) != null ||
                                 FreeMinutes.available && FreeMinutes.subscribed(this))) "Optional"
                          else if (apiKey.isBlank() && FreeMinutes.available) freeMinutesText

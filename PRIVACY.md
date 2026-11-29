@@ -16,7 +16,7 @@ If you subscribe or buy extra hours in the Play Store build, Google Play takes t
 
 ## Hours given to you
 
-The developer can give a person hours each month without a subscription. Each person gets a link with an access code. Tapping the link on your phone opens Word for Word, which checks the code with Word for Word's server and keeps it on your phone. In the GitHub builds you can also type the code in Settings.
+The developer can give a person hours each month without a subscription. Each person gets a link with an access code. Tapping the link on your phone opens Word for Word, which checks the code with Word for Word's server and keeps it on your phone.
 
 The developer's list of people with hours holds the name he typed for each person, their code and their monthly hours. The app sends the code with each recording, and the server stores the time used per code per month.
 

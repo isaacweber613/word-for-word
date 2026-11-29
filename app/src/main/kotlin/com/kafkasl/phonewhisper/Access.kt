@@ -16,8 +16,8 @@ import java.io.IOException
  * each person gets an access code (server/src/index.ts) and a link with it, [LINK] + code. Tapping
  * the link opens the app (an Android App Link, MainActivity), which checks the code and keeps it.
  * Isaac (2026-11-24) didn't want Google sign-in for this: "People will wonder what is the Google Sign
- * in for." So the Play build shows no row for it; the GitHub builds also have a Settings row to type
- * the code. With a code, recordings with no OpenRouter key go to Word for Word's server in every build,
+ * in for." No build has a Settings row to type the code (the GitHub builds had one until Isaac asked
+ * to remove it, 2026-11-28); the link is the only way in. With a code, recordings with no OpenRouter key go to Word for Word's server in every build,
  * and the code is sent with each one (X-Access-Code), so the given hours are used first.
  */
 object Access {
@@ -57,7 +57,7 @@ object Access {
     /** [who] when the code is now in use, else [error] to show. Called back off the main thread. */
     class Answer(val who: String?, val error: String?)
 
-    /** Checks a code (typed, or from a tapped link) with the server and keeps it when it's good. */
+    /** Checks a code from a tapped link with the server and keeps it when it's good. */
     fun useCode(context: Context, raw: String, callback: (Answer) -> Unit) {
         val code = normalize(raw) ?: return callback(Answer(null, "An access code has 12 letters and numbers."))
         val request = Request.Builder().url(BuildConfig.SERVICE_URL + "/v1/usage")

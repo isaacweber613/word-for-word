@@ -260,7 +260,8 @@ person stops the code at the next call, and the app forgets it (`/v1/usage` answ
   signing key and the debug key the GitHub builds use. Without the app, `docs/a/index.html` says to install
   it and tap again, with an "Open in Word for Word" button (`wordforword://a/<code>`). The app checks the
   code with `GET /v1/usage` and says "Done. Your hours are ready to use."
-- The Play build shows no row for it; the GitHub builds also have Settings, "Access code", to type it.
+- No build shows a row for it; the link is the only way in. The GitHub builds had a Settings row, "Access code",
+  to type it, until Isaac asked on 2026-11-28 to remove it "just like the play version" (0.9.20).
 - 0.9.15 (GitHub only) had "Sign in with Google" in the Play build instead. Isaac, 2026-11-24: "I don't
   want to add Google Sign in just so I could give for three friends access... People will wonder what is
   the Google Sign in for." It also made the Play APK 7.1% bigger. 0.9.16 removed it and its endpoint. The
