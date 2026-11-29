@@ -68,7 +68,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         // How long after typing the box is read again to see the words stayed. Long enough for any
         // app to have drawn a few frames, short enough that the message shows while you still look.
         private const val TYPED_CHECK_MS = 1000L
-        private const val NO_WORDS ="No words came back. Try speaking a little louder."
+        private const val NO_WORDS = "No words came back. Try speaking a little louder."
 
         /** WhatsApp's message box doesn't always flag its "Message" placeholder. */
         private val BUILT_IN_PLACEHOLDERS = setOf(
