@@ -65,9 +65,6 @@ class WhisperAccessibilityService : AccessibilityService() {
         private const val COLOR_YIDDISH = 0xDD0EA5E9.toInt()
         private const val COLOR_FEEDBACK_BG = 0xEE1C1C1E.toInt()
         private const val COLOR_RING = 0xFFE8EAED.toInt()
-        // How long after typing the box is read again to see the words stayed. Long enough for any
-        // app to have drawn a few frames, short enough that the message shows while you still look.
-        private const val TYPED_CHECK_MS = 1000L
         private const val NO_WORDS ="No words came back. Try speaking a little louder."
 
         /** WhatsApp's message box doesn't always flag its "Message" placeholder. */
@@ -1106,15 +1103,11 @@ class WhisperAccessibilityService : AccessibilityService() {
      * that (for example, Termux's terminal) does it copy to the clipboard and paste, saying so.
      */
     private fun injectText(text: String) {
-        if (typeLikeKeyboard(text)) {
-            Log.i(TAG, "Text typed like a keyboard")
-            // The box with the cursor. In Chrome, input focus can name the whole web page instead
-            // of the box in it, whose text would read empty, so only an editable box counts.
-            val candidates = findInjectionCandidates()
-            val focused = candidates.firstOrNull { it.isFocused && it.isEditable }?.let { AccessibilityNodeInfo.obtain(it) }
-            candidates.forEach { it.recycle() }
-            if (focused != null) checkTextLanded(focused, text, "keyboard")
-            else Analytics.track("text_inserted", mapOf("method" to "keyboard"))
+        val keyboard = typeLikeKeyboard(text)
+        if (keyboard != null) {
+            Log.i(TAG, "Text typed like a keyboard; the box shows it before the cursor => $keyboard")
+            Analytics.track("text_inserted", mapOf("method" to if (keyboard) "keyboard" else "keyboard_dropped"))
+            if (!keyboard) copyInstead(text)
             return
         }
 
@@ -1127,7 +1120,7 @@ class WhisperAccessibilityService : AccessibilityService() {
             for (candidate in candidates) {
                 if (trySetText(candidate, text)) {
                     typed = true
-                    checkTextLanded(AccessibilityNodeInfo.obtain(candidate), text, "typed")
+                    checkTextLanded(candidate, text)
                     break
                 }
             }
@@ -1152,18 +1145,30 @@ class WhisperAccessibilityService : AccessibilityService() {
 
     /**
      * Puts the words in at the cursor, over any selected text, as a keyboard would. Needs
-     * Android 13 or later and a box with the cursor; false when it can't.
+     * Android 13 or later and a box with the cursor; null when it can't. Then asks the box for
+     * the text before the cursor: the box answers after it has taken the words, so true means
+     * they're there and false means it dropped them. A box that can't answer counts as true,
+     * the same as for any keyboard.
      */
-    private fun typeLikeKeyboard(text: String): Boolean {
-        if (android.os.Build.VERSION.SDK_INT < 33) return false
-        val connection = inputMethod?.currentInputConnection ?: return false
+    private fun typeLikeKeyboard(text: String): Boolean? {
+        if (android.os.Build.VERSION.SDK_INT < 33) return null
+        val connection = inputMethod?.currentInputConnection ?: return null
         // Add a space when dictating right after a word, so two dictations don't run together.
         val before = connection.getSurroundingText(1, 0, 0)?.let { s ->
             s.text.subSequence(0, s.selectionStart.coerceIn(0, s.text.length)).toString()
         }.orEmpty()
         val needsSpace = before.isNotEmpty() && !before.last().isWhitespace() && !text.first().isWhitespace()
-        connection.commitText(if (needsSpace) " $text" else text, 1, null)
-        return true
+        val typed = if (needsSpace) " $text" else text
+        connection.commitText(typed, 1, null)
+        val after = connection.getSurroundingText(typed.length, 0, 0) ?: return true
+        return after.text.subSequence(0, after.selectionStart.coerceIn(0, after.text.length))
+            .contains(text.trim())
+    }
+
+    private fun copyInstead(text: String) {
+        (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+            .setPrimaryClip(ClipData.newPlainText("Word for Word", text))
+        showCopiedInstead()
     }
 
     private fun showCopiedInstead() {
@@ -1174,35 +1179,26 @@ class WhisperAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Some boxes answer "done" and then drop the words. Neither way of typing says whether the box
-     * kept them right away, and some apps take a moment to show them, so a moment later this reads
-     * the box again; if the words aren't there, they go to the clipboard with the usual message,
-     * never lost without a word. It never types them a second time: a box that was only slow
-     * would get them twice.
+     * Some boxes answer "done" to ACTION_SET_TEXT and keep nothing (Grok in X, 2026-11-29). The
+     * action runs in the app before it answers, so the box is read again right away; if the words
+     * aren't there, they go to the clipboard with the usual message, never lost without a word.
+     * It never types them a second time.
      */
-    private fun checkTextLanded(node: AccessibilityNodeInfo, text: String, method: String) {
-        handler.postDelayed({
-            try {
-                // The box is gone (the screen changed) or hides what's in it: nothing to check.
-                if (!node.refresh() || node.isPassword) {
-                    Analytics.track("text_inserted", mapOf("method" to method))
-                    return@postDelayed
-                }
-                val now = if (isPlaceholder(node)) "" else node.text?.toString().orEmpty()
-                val landed = now.contains(text.trim())
-                Log.i(TAG, "Typed text still in the box a moment later => $landed (textLength=${now.length})")
-                Analytics.track("text_inserted", mapOf("method" to if (landed) method else "${method}_dropped"))
-                if (!landed) {
-                    (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
-                        .setPrimaryClip(ClipData.newPlainText("Word for Word", text))
-                    showCopiedInstead()
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Couldn't check the typed text", e)
-            } finally {
-                node.recycle()
+    private fun checkTextLanded(node: AccessibilityNodeInfo, text: String) {
+        try {
+            // The box is gone (the screen changed) or hides what's in it: nothing to check.
+            if (!node.refresh() || node.isPassword) {
+                Analytics.track("text_inserted", mapOf("method" to "typed"))
+                return
             }
-        }, TYPED_CHECK_MS)
+            val now = if (isPlaceholder(node)) "" else node.text?.toString().orEmpty()
+            val landed = now.contains(text.trim())
+            Log.i(TAG, "Typed text in the box => $landed (textLength=${now.length})")
+            Analytics.track("text_inserted", mapOf("method" to if (landed) "typed" else "typed_dropped"))
+            if (!landed) copyInstead(text)
+        } catch (e: Exception) {
+            Log.w(TAG, "Couldn't check the typed text", e)
+        }
     }
 
     private fun findInjectionCandidates(): List<AccessibilityNodeInfo> {
