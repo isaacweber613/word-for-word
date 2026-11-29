@@ -65,7 +65,10 @@ class WhisperAccessibilityService : AccessibilityService() {
         private const val COLOR_YIDDISH = 0xDD0EA5E9.toInt()
         private const val COLOR_FEEDBACK_BG = 0xEE1C1C1E.toInt()
         private const val COLOR_RING = 0xFFE8EAED.toInt()
-        private const val NO_WORDS = "No words came back. Try speaking a little louder."
+        // How long after typing the box is read again to see the words stayed. Long enough for any
+        // app to have drawn a few frames, short enough that the message shows while you still look.
+        private const val TYPED_CHECK_MS = 1000L
+        private const val NO_WORDS ="No words came back. Try speaking a little louder."
 
         /** WhatsApp's message box doesn't always flag its "Message" placeholder. */
         private val BUILT_IN_PLACEHOLDERS = setOf(
@@ -1108,7 +1111,11 @@ class WhisperAccessibilityService : AccessibilityService() {
         try {
             // First pass: set the text directly. No clipboard involved.
             for (candidate in candidates) {
-                if (trySetText(candidate, text)) { typed = true; break }
+                if (trySetText(candidate, text)) {
+                    typed = true
+                    checkTextLanded(AccessibilityNodeInfo.obtain(candidate), text)
+                    break
+                }
             }
             // Second pass, only for boxes that refuse direct typing: clipboard + paste.
             if (!typed) {
@@ -1119,20 +1126,52 @@ class WhisperAccessibilityService : AccessibilityService() {
                     if (tryPaste(candidate)) { pasted = true; break }
                 }
                 Analytics.track("text_inserted", mapOf("method" to if (pasted) "pasted" else "clipboard_only"))
-                showFeedback(if (pasted) "Pasted (this box doesn't accept typed text)"
-                             else "Couldn't type here. Copied to clipboard and saved to history", 3000)
-                if (!pasted) {
-                    showingPasteFailure = true
-                    handler.removeCallbacks(endPasteFailure)
-                    handler.postDelayed(endPasteFailure, 3000)
-                }
+                if (pasted) showFeedback("Pasted (this box doesn't accept typed text)", 3000)
+                else showCopiedInstead()
             }
-            if (typed) Analytics.track("text_inserted", mapOf("method" to "typed"))
         } finally {
             candidates.forEach { it.recycle() }
         }
 
         Log.i(TAG, if (typed) "Text typed with ACTION_SET_TEXT" else "Fell back to clipboard")
+    }
+
+    private fun showCopiedInstead() {
+        showFeedback("Couldn't type here. Copied to clipboard and saved to history", 3000)
+        showingPasteFailure = true
+        handler.removeCallbacks(endPasteFailure)
+        handler.postDelayed(endPasteFailure, 3000)
+    }
+
+    /**
+     * Some boxes answer "done" to typed text and then drop it (Isaac, 2026-11-29: Grok's box in
+     * the X app). A moment later this reads the box again; if the words aren't there, they go to
+     * the clipboard with the usual message, so they are never lost without a word. It never pastes
+     * them itself: a box that was only slow to show them would get them twice.
+     */
+    private fun checkTextLanded(node: AccessibilityNodeInfo, text: String) {
+        handler.postDelayed({
+            try {
+                // The box is gone (the screen changed) or hides what's in it: nothing to check.
+                if (!node.refresh() || node.isPassword) {
+                    Analytics.track("text_inserted", mapOf("method" to "typed"))
+                    return@postDelayed
+                }
+                val now = if (isPlaceholder(node)) "" else node.text?.toString().orEmpty()
+                val landed = now.contains(text.trim())
+                Log.i(TAG, "Typed text still in the box a moment later => $landed (textLength=${now.length})")
+                Analytics.track("text_inserted", mapOf("method" to if (landed) "typed" else "typed_dropped"))
+                if (!landed) {
+                    (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                        .setPrimaryClip(ClipData.newPlainText("Word for Word", text))
+                    showCopiedInstead()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Couldn't check the typed text", e)
+            } finally {
+                node.recycle()
+            }
+        }, TYPED_CHECK_MS)
     }
 
     private fun findInjectionCandidates(): List<AccessibilityNodeInfo> {
