@@ -1099,11 +1099,25 @@ class WhisperAccessibilityService : AccessibilityService() {
     // --- Text injection ---
 
     /**
-     * Types the text straight into the focused box without touching the clipboard.
-     * Only when no box accepts typed text (for example, Termux's terminal) does it
-     * fall back to copying to the clipboard and pasting, and it says so on screen.
+     * Types the text into the focused box the way a keyboard does (Android 13 and later), so
+     * every box takes it as typing. Isaac (2026-11-29): Grok's box in X dropped text set any
+     * other way, while pasting from Gboard worked. Without a keyboard connection (older Android,
+     * or no box has the cursor) it sets the box's text directly, and only when no box accepts
+     * that (for example, Termux's terminal) does it copy to the clipboard and paste, saying so.
      */
     private fun injectText(text: String) {
+        if (typeLikeKeyboard(text)) {
+            Log.i(TAG, "Text typed like a keyboard")
+            // The box with the cursor. In Chrome, input focus can name the whole web page instead
+            // of the box in it, whose text would read empty, so only an editable box counts.
+            val candidates = findInjectionCandidates()
+            val focused = candidates.firstOrNull { it.isFocused && it.isEditable }?.let { AccessibilityNodeInfo.obtain(it) }
+            candidates.forEach { it.recycle() }
+            if (focused != null) checkTextLanded(focused, text, "keyboard")
+            else Analytics.track("text_inserted", mapOf("method" to "keyboard"))
+            return
+        }
+
         val candidates = findInjectionCandidates()
         Log.i(TAG, "Injecting text into ${candidates.size} candidate node(s)")
 
@@ -1113,7 +1127,7 @@ class WhisperAccessibilityService : AccessibilityService() {
             for (candidate in candidates) {
                 if (trySetText(candidate, text)) {
                     typed = true
-                    checkTextLanded(AccessibilityNodeInfo.obtain(candidate), text)
+                    checkTextLanded(AccessibilityNodeInfo.obtain(candidate), text, "typed")
                     break
                 }
             }
@@ -1137,14 +1151,17 @@ class WhisperAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Puts the words in at the cursor as a keyboard would (Android 13 and later), for boxes that
-     * only listen to the keyboard. [current] is what the box holds now, for the space between words.
+     * Puts the words in at the cursor, over any selected text, as a keyboard would. Needs
+     * Android 13 or later and a box with the cursor; false when it can't.
      */
-    private fun typeLikeKeyboard(current: String, text: String): Boolean {
+    private fun typeLikeKeyboard(text: String): Boolean {
         if (android.os.Build.VERSION.SDK_INT < 33) return false
         val connection = inputMethod?.currentInputConnection ?: return false
-        val needsSpace = current.isNotEmpty() && !current.last().isWhitespace() && !text.first().isWhitespace()
-        // Android gives no answer here, so a box that ignores even this keeps the old silence.
+        // Add a space when dictating right after a word, so two dictations don't run together.
+        val before = connection.getSurroundingText(1, 0, 0)?.let { s ->
+            s.text.subSequence(0, s.selectionStart.coerceIn(0, s.text.length)).toString()
+        }.orEmpty()
+        val needsSpace = before.isNotEmpty() && !before.last().isWhitespace() && !text.first().isWhitespace()
         connection.commitText(if (needsSpace) " $text" else text, 1, null)
         return true
     }
@@ -1157,32 +1174,25 @@ class WhisperAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Some boxes answer "done" to typed text and then drop it (Isaac, 2026-11-29: Grok's box in
-     * the X app). A moment later this reads the box again; if the words aren't there, they go to
-     * the clipboard with the usual message, so they are never lost without a word. It never pastes
-     * them itself: a box that was only slow to show them would get them twice.
+     * Some boxes answer "done" and then drop the words. Neither way of typing says whether the box
+     * kept them right away, and some apps take a moment to show them, so a moment later this reads
+     * the box again; if the words aren't there, they go to the clipboard with the usual message,
+     * never lost without a word. It never types them a second time: a box that was only slow
+     * would get them twice.
      */
-    private fun checkTextLanded(node: AccessibilityNodeInfo, text: String) {
+    private fun checkTextLanded(node: AccessibilityNodeInfo, text: String, method: String) {
         handler.postDelayed({
             try {
                 // The box is gone (the screen changed) or hides what's in it: nothing to check.
                 if (!node.refresh() || node.isPassword) {
-                    Analytics.track("text_inserted", mapOf("method" to "typed"))
+                    Analytics.track("text_inserted", mapOf("method" to method))
                     return@postDelayed
                 }
                 val now = if (isPlaceholder(node)) "" else node.text?.toString().orEmpty()
                 val landed = now.contains(text.trim())
                 Log.i(TAG, "Typed text still in the box a moment later => $landed (textLength=${now.length})")
-                // Isaac (2026-11-29): pasting from Gboard works in that box. Gboard puts text in the
-                // way a keyboard types it, which Android 13 and later lets this service do too.
-                val keyed = !landed && typeLikeKeyboard(now, text)
-                Log.i(TAG, if (landed) "No keyboard typing needed" else "Typed like a keyboard => $keyed")
-                Analytics.track("text_inserted", mapOf("method" to when {
-                    landed -> "typed"
-                    keyed -> "keyboard"
-                    else -> "typed_dropped"
-                }))
-                if (!landed && !keyed) {
+                Analytics.track("text_inserted", mapOf("method" to if (landed) method else "${method}_dropped"))
+                if (!landed) {
                     (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
                         .setPrimaryClip(ClipData.newPlainText("Word for Word", text))
                     showCopiedInstead()
