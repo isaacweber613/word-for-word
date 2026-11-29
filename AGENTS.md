@@ -235,7 +235,11 @@ Paid hours count 1:1 on any model up to $0.15 an hour and faster above it (free 
 - Extra hours: $1 for 4 hours. They never expire, but work only while the $3 subscription is
   active.
 - A model that costs more than the default uses up the hours faster, in proportion to its price.
-  The app doesn't show hours left: "it shouldn't really be shown it's going to be confusing."
+  At first the app didn't show hours left ("it shouldn't really be shown it's going to be confusing").
+  Isaac, 2026-11-29: "It's so confusing. It doesn't tell you how many hours you have. Not this, and not if
+  you're subscribed." Since 0.9.21 `/v1/usage` also answers `plan` (the subscription's seconds, used, extra
+  bought), and Settings shows "8.5 of 10 hours left this month, plus 4 extra hours" under Subscribed, and a
+  row "Hours from <name>" with "19.5 of 20 hours left this month" (or "Unlimited") for hours given by link.
 - When the free minutes run out, the app offers the subscription first; your own OpenRouter key
   stays an option, not the main suggestion.
 - A yearly plan comes later: "i do want to add it in the future, maybe in 3 months from now."

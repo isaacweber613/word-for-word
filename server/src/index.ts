@@ -39,7 +39,7 @@
  *                            Failed checks list (table failed_checks).
  *   POST /v1/transcriptions  same JSON body as OpenRouter's /api/v1/audio/transcriptions. The
  *                            body's model is ignored. Answers like OpenRouter, with X-Model.
- *   GET  /v1/usage           {"used_seconds", "free_seconds", "month", "subscribed", "out"}
+ *   GET  /v1/usage           {"used_seconds", "free_seconds", "month", "subscribed", "out", "access", "plan"}
  *   POST /v1/purchases       {"product_id", "purchase_token"}: a Google Play purchase to check
  *                            and count. Answers {"subscribed", "out"}.
  *
@@ -611,7 +611,11 @@ export async function handle(request: Request, env: Env, store: Store, now = new
       subscribed: subscribed(a.sub, now.getTime()), out: !pickFor(a),
       // The hours given to this code; null when the call had no code or the code was removed (the app then
       // forgets it), so hours given to the phone itself don't show here.
-      access: g && !g.device ? { who: g.who, seconds: g.seconds, used_seconds: g.used } : null });
+      access: g && !g.device ? { who: g.who, seconds: g.seconds, used_seconds: g.used } : null,
+      // The subscription's hours this paid month and the extra hours bought, shown in the app's Settings
+      // (Isaac, 2026-11-29: "It doesn't tell you how many hours you have"); null when not subscribed.
+      plan: subscribed(a.sub, now.getTime())
+        ? { seconds: SUB_SECONDS, used_seconds: a.sub!.used, extra_seconds: Math.max(0, a.credit) } : null });
   }
 
   if (url.pathname === "/v1/purchases" && request.method === "POST") {
