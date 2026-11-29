@@ -116,7 +116,15 @@ object FreeMinutes {
         }
     }
 
-    data class Usage(val usedSeconds: Double, val freeSeconds: Double, val subscribed: Boolean, val out: Boolean)
+    /**
+     * [given]: hours someone gave this phone by link, [plan]: the subscription's hours this paid month plus
+     * extra hours bought; each null when the phone has none (Isaac, 2026-11-29: show how many hours are left).
+     */
+    data class Usage(val usedSeconds: Double, val freeSeconds: Double, val subscribed: Boolean, val out: Boolean,
+                     val given: Given? = null, val plan: Plan? = null)
+    /** [seconds] is null for unlimited. */
+    data class Given(val who: String, val seconds: Double?, val usedSeconds: Double)
+    data class Plan(val seconds: Double, val usedSeconds: Double, val extraSeconds: Double)
 
     private val http by lazy { OkHttpClient() }
 
@@ -140,7 +148,11 @@ object FreeMinutes {
                     if (!response.isSuccessful || body == null) null
                     else JSONObject(body).let {
                         Usage(it.getDouble("used_seconds"), it.getDouble("free_seconds"),
-                            it.optBoolean("subscribed"), it.optBoolean("out"))
+                            it.optBoolean("subscribed"), it.optBoolean("out"),
+                            it.optJSONObject("access")?.let { g -> Given(g.optString("who"),
+                                if (g.isNull("seconds")) null else g.getDouble("seconds"), g.optDouble("used_seconds", 0.0)) },
+                            it.optJSONObject("plan")?.let { p -> Plan(p.getDouble("seconds"),
+                                p.optDouble("used_seconds", 0.0), p.optDouble("extra_seconds", 0.0)) })
                     }
                 } catch (e: Exception) { null }
                 usage?.let { remember(context, it.subscribed, it.out) }

@@ -65,7 +65,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         private const val COLOR_YIDDISH = 0xDD0EA5E9.toInt()
         private const val COLOR_FEEDBACK_BG = 0xEE1C1C1E.toInt()
         private const val COLOR_RING = 0xFFE8EAED.toInt()
-        private const val NO_WORDS ="No words came back. Try speaking a little louder."
+        private const val NO_WORDS = "No words came back. Try speaking a little louder."
 
         /** WhatsApp's message box doesn't always flag its "Message" placeholder. */
         private val BUILT_IN_PLACEHOLDERS = setOf(

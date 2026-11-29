@@ -224,7 +224,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(sectionHeader("Settings"))
         
         // The paid plan, Play build only (Isaac, 2026-11-20): subscribe, then add hours or manage it.
-        // No count of hours left: "it shouldn't really be shown it's going to be confusing."
+        // Shows the hours left (Isaac, 2026-11-29: "It doesn't tell you how many hours you have").
         planRow = settingsRow("Subscribe", "") { onPlanTap() }
         planRowTitle = planRow.findViewWithTag("title")
         planRowSub = planRow.findViewWithTag("subtitle")
@@ -232,7 +232,13 @@ class MainActivity : AppCompatActivity() {
         root.addView(planRow)
 
         // Hours someone gave you (Access) come only from tapping their link; no build has a row to type
-        // the code (Play since 2026-11-24, GitHub builds since Isaac asked on 2026-11-28).
+        // the code (Play since 2026-11-24, GitHub builds since Isaac asked on 2026-11-28). This row only
+        // shows how many are left, while the phone has them (Isaac, 2026-11-29).
+        givenRow = settingsRow("Your hours", "")
+        givenRowTitle = givenRow.findViewWithTag("title")
+        givenRowSub = givenRow.findViewWithTag("subtitle")
+        givenRow.visibility = View.GONE
+        root.addView(givenRow)
 
         val keyRow = settingsRow("OpenRouter API Key", "Tap to set") { promptApiKey() }
         keyRowSub = keyRow.findViewWithTag("subtitle")
@@ -552,6 +558,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private var freeMinutesText = "Optional. Without a key you get free minutes each month"
+    private lateinit var givenRow: View
+    private lateinit var givenRowTitle: TextView
+    private lateinit var givenRowSub: TextView
+    /** What the server last said about hours given by link and the subscription's hours, for the rows above. */
+    private var lastUsage: FreeMinutes.Usage? = null
+
+    /** Hours in plain words, rounded down to a tenth: "19.5", "20", "0". */
+    private fun hours(seconds: Double): String {
+        val tenths = Math.floor(Math.max(0.0, seconds) / 360).toLong()
+        return if (tenths % 10 == 0L) (tenths / 10).toString() else "${tenths / 10}.${tenths % 10}"
+    }
 
     /** Shows how many of this month's free minutes are used, under the API key row. */
     private fun loadFreeMinutes() {
@@ -564,6 +581,7 @@ class MainActivity : AppCompatActivity() {
                 val used = Math.ceil(usage.usedSeconds / 60).toInt().coerceAtMost((usage.freeSeconds / 60).toInt())
                 val free = (usage.freeSeconds / 60).toInt()
                 freeMinutesText = "Optional. Without a key: $used of $free free minutes used this month"
+                lastUsage = usage
                 if (!isFinishing) refresh()
             }
         }
@@ -867,13 +885,26 @@ class MainActivity : AppCompatActivity() {
         if (Billing.available) {
             val subscribed = FreeMinutes.subscribed(this)
             val out = FreeMinutes.out(this)
+            val plan = lastUsage?.plan?.takeIf { subscribed }
+            val given = lastUsage?.given?.takeIf { Access.code(this) != null }
             planRowTitle.text = if (subscribed) "Subscribed" else "Subscribe"
             planRowSub.text = when {
+                plan != null -> "${hours(plan.seconds - plan.usedSeconds)} of ${hours(plan.seconds)} hours left this month" +
+                    (if (plan.extraSeconds > 0) ", plus ${hours(plan.extraSeconds)} extra hours" else "") +
+                    ". Tap to add 4 hours for \$1"
+                given != null && !subscribed -> "10 hours of dictation a month for \$3"
                 subscribed && out -> "This month's hours are used. Tap to add 4 hours for \$1"
                 subscribed -> "Tap to add 4 hours for \$1, or manage the subscription"
                 out -> "This month's free minutes are used. 10 hours a month for \$3"
                 else -> "10 hours of dictation a month for \$3"
             }
+        }
+        val given = lastUsage?.given?.takeIf { Access.code(this) != null }
+        givenRow.visibility = if (given != null) View.VISIBLE else View.GONE
+        if (given != null) {
+            givenRowTitle.text = if (given.who.isNotBlank()) "Hours from ${given.who}" else "Your hours"
+            givenRowSub.text = given.seconds?.let { "${hours(it - given.usedSeconds)} of ${hours(it)} hours left this month" }
+                ?: "Unlimited"
         }
         keyRowSub.text = if (apiKey.isBlank() && (Access.code(this) != null ||
                                 FreeMinutes.available && FreeMinutes.subscribed(this))) "Optional"

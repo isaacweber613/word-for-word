@@ -19,8 +19,8 @@ android {
         applicationId = "com.isaacweber.wordforword"
         minSdk = 23
         targetSdk = 36
-        versionCode = 57
-        versionName = "0.9.20"
+        versionCode = 61
+        versionName = "0.9.24"
 
         ndk { abiFilters += "arm64-v8a" }
 

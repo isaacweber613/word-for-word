@@ -309,7 +309,7 @@ describe("transcription server", () => {
   it("reports usage", async () => {
     const res = await handle(new Request("https://example.com/v1/usage", { headers: { "X-Device-Id": device } }),
       env, memoryStore({ free: 90 }).store, now, ok);
-    expect(await res.json()).toEqual({ used_seconds: 90, free_seconds: 1800, month: "2026-11", subscribed: false, out: false, access: null });
+    expect(await res.json()).toEqual({ used_seconds: 90, free_seconds: 1800, month: "2026-11", subscribed: false, out: false, access: null, plan: null });
   });
 
   it("checks a top-up with Google once and adds its hours once", async () => {
@@ -346,6 +346,9 @@ describe("transcription server", () => {
     }), { ...env, GOOGLE_SERVICE_ACCOUNT: sa }, store, now, google);
     expect(await res.json()).toEqual({ subscribed: true, out: false });
     expect(s.sub).toEqual({ token: "sub", product: "monthly", expiry: later, state: "ACTIVE", checked: now.getTime(), period: later });
+    const usage = await handle(new Request("https://example.com/v1/usage", { headers: { "X-Device-Id": device } }),
+      { ...env, GOOGLE_SERVICE_ACCOUNT: sa }, store, now, google);
+    expect((await usage.json() as { plan: unknown }).plan).toEqual({ seconds: 36000, used_seconds: 0, extra_seconds: 0 });
   });
 
   it("refuses a refunded or unpaid subscription even when its expiry is still ahead", async () => {
