@@ -1103,11 +1103,9 @@ class WhisperAccessibilityService : AccessibilityService() {
      * that (for example, Termux's terminal) does it copy to the clipboard and paste, saying so.
      */
     private fun injectText(text: String) {
-        val keyboard = typeLikeKeyboard(text)
-        if (keyboard != null) {
-            Log.i(TAG, "Text typed like a keyboard; the box shows it before the cursor => $keyboard")
-            Analytics.track("text_inserted", mapOf("method" to if (keyboard) "keyboard" else "keyboard_dropped"))
-            if (!keyboard) copyInstead(text)
+        if (typeLikeKeyboard(text)) {
+            Log.i(TAG, "Text typed like a keyboard")
+            Analytics.track("text_inserted", mapOf("method" to "keyboard"))
             return
         }
 
@@ -1145,24 +1143,21 @@ class WhisperAccessibilityService : AccessibilityService() {
 
     /**
      * Puts the words in at the cursor, over any selected text, as a keyboard would. Needs
-     * Android 13 or later and a box with the cursor; null when it can't. Then asks the box for
-     * the text before the cursor: the box answers after it has taken the words, so true means
-     * they're there and false means it dropped them. A box that can't answer counts as true,
-     * the same as for any keyboard.
+     * Android 13 or later and a box with the cursor; false when it can't. Nothing reads the box
+     * back afterwards: Isaac (2026-11-29) saw 0.9.24 copy words Telegram had typed fine to the
+     * clipboard with the "Couldn't type here" message, so the read-back can't be trusted, and a
+     * box that drops keyboard typing would drop every keyboard's words too.
      */
-    private fun typeLikeKeyboard(text: String): Boolean? {
-        if (android.os.Build.VERSION.SDK_INT < 33) return null
-        val connection = inputMethod?.currentInputConnection ?: return null
+    private fun typeLikeKeyboard(text: String): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < 33) return false
+        val connection = inputMethod?.currentInputConnection ?: return false
         // Add a space when dictating right after a word, so two dictations don't run together.
         val before = connection.getSurroundingText(1, 0, 0)?.let { s ->
             s.text.subSequence(0, s.selectionStart.coerceIn(0, s.text.length)).toString()
         }.orEmpty()
         val needsSpace = before.isNotEmpty() && !before.last().isWhitespace() && !text.first().isWhitespace()
-        val typed = if (needsSpace) " $text" else text
-        connection.commitText(typed, 1, null)
-        val after = connection.getSurroundingText(typed.length, 0, 0) ?: return true
-        return after.text.subSequence(0, after.selectionStart.coerceIn(0, after.text.length))
-            .contains(text.trim())
+        connection.commitText(if (needsSpace) " $text" else text, 1, null)
+        return true
     }
 
     private fun copyInstead(text: String) {
