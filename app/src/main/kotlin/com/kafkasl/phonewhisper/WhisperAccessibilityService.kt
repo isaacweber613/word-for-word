@@ -701,7 +701,8 @@ class WhisperAccessibilityService : AccessibilityService() {
             button?.background = circle(color)
             button?.setImageResource(if (state == State.RETRY) R.drawable.ic_retry else R.drawable.ic_mic)
             applyKeepScreenOn()
-            showCancel(state == State.RECORDING)
+            // Not with "Type while you talk": pieces already typed can't be taken back (Isaac, 2026-12-01).
+            showCancel(state == State.RECORDING && splitter == null)
         }
         // Every state change goes through here; once back to idle, hide again if the keyboard closed.
         scheduleVisibilityUpdate()
