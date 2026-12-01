@@ -202,7 +202,7 @@ class MainActivity : AppCompatActivity() {
         }
         val liveSubtitle = "Types your words each time you pause. Silent pauses aren't sent"
         lateinit var liveRow: LinearLayout
-        liveRow = settingsRow("Type while you talk", liveSubtitle, liveSwitch) {
+        liveRow = settingsRow("Live transcription", liveSubtitle, liveSwitch) {
             val on = !liveSwitch.isChecked
             val sub = liveRow.findViewWithTag<TextView>("subtitle")
             if (!on || SileroVad.downloaded(this)) {

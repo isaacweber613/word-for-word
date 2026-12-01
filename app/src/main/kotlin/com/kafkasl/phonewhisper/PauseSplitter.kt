@@ -1,7 +1,7 @@
 package com.kafkasl.phonewhisper
 
 /**
- * "Type while you talk" (Isaac, 2026-12-01): cuts a recording into pieces at pauses, so each piece
+ * "Live transcription" (Isaac, 2026-12-01): cuts a recording into pieces at pauses, so each piece
  * can be sent and typed while the person keeps talking. OpenRouter has no streaming speech-to-text,
  * so this is the pause-and-send way its guide suggests, with the Silero speech detector it names.
  *

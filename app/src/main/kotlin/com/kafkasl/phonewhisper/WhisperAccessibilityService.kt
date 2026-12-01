@@ -112,7 +112,7 @@ class WhisperAccessibilityService : AccessibilityService() {
     /** The same recording, compressed while it records (cloud takes only, see OggOpus.Stream). */
     private var opusStream: OggOpus.Stream? = null
 
-    // "Type while you talk" (PREF_LIVE): each piece is sent at a pause and typed in order.
+    // "Live transcription" (PREF_LIVE): each piece is sent at a pause and typed in order.
     /** Cuts the take at pauses; null when the setting is off and for Yiddish takes. */
     private var splitter: PauseSplitter? = null
     /** Changes with every take and on cancel, so a piece still on its way from an earlier take is never typed. */
@@ -701,7 +701,7 @@ class WhisperAccessibilityService : AccessibilityService() {
             button?.background = circle(color)
             button?.setImageResource(if (state == State.RETRY) R.drawable.ic_retry else R.drawable.ic_mic)
             applyKeepScreenOn()
-            // Not with "Type while you talk": pieces already typed can't be taken back (Isaac, 2026-12-01).
+            // Not with "Live transcription": pieces already typed can't be taken back (Isaac, 2026-12-01).
             showCancel(state == State.RECORDING && splitter == null)
         }
         // Every state change goes through here; once back to idle, hide again if the keyboard closed.
@@ -968,7 +968,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         val rec = audioRecord!!
         val out = ByteArrayOutputStream()
         pcmStream = out
-        // "Type while you talk": pieces are cut at pauses and compressed as they're sent. Without the
+        // "Live transcription": pieces are cut at pauses and compressed as they're sent. Without the
         // speech detector's download, the take records the usual way.
         val vad = if (!yiddish && prefs().getBoolean(PREF_LIVE, false)) SileroVad.weights(this)?.let { SileroVad(it) } else null
         val split = vad?.let { v -> PauseSplitter { v.probability(it) } }
@@ -1069,7 +1069,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         reset("Recording discarded")
     }
 
-    /** Sends one piece of a "Type while you talk" take. Main thread. */
+    /** Sends one piece of a "Live transcription" take. Main thread. */
     private fun sendPiece(take: Int, pcm: ByteArray) {
         if (take != liveTake) return
         val n = piecesSent++

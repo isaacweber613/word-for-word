@@ -19,7 +19,7 @@ import kotlin.math.tanh
  * (SileroVadTest).
  *
  * Its weights (1.2 MB, models/silero-vad-v6.bin in this repository, taken from the ONNX file
- * faster-whisper ships) are downloaded only when "Type while you talk" is turned on, so the app
+ * faster-whisper ships) are downloaded only when "Live transcription" is turned on, so the app
  * stays the same size for everyone else.
  */
 class SileroVad(private val w: Weights) {

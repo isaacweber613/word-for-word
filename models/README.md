@@ -3,7 +3,7 @@
 `silero-vad-v6.bin`: the weights of Silero VAD v6 (https://github.com/snakers4/silero-vad), taken
 from the `silero_vad_v6.onnx` that faster-whisper 1.2.1 ships, as little-endian float32 in the order
 `SileroVad.Weights` reads them. The app downloads it from this folder on `main` only when
-"Type while you talk" is turned on, and checks its SHA-256
+"Live transcription" is turned on, and checks its SHA-256
 (`ffa2ebcab0227dd3d8e027d0cb7505a661f58f7e062563cf05959a650db34c72`). Don't move or change it
 without updating `SileroVad.kt`, or phones can't turn the setting on.
 
