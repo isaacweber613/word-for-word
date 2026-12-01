@@ -74,6 +74,11 @@ Implemented in `src/play/.../Billing.kt` (no-op stand-in in `src/github/`).
 - **Authorization and holds:** `yiddishtry` calls this Worker's RPC `Yiddish` (`WFW` binding) with `X-Device-Id` + `X-Device-Token`. Requires Play Integrity and remaining time (counts 2x, reserved in `yiddish_takes`, 210 s expiry); no phone is exempt. Deploy order for RPC changes: D1 migrations -> `server/` -> `yiddish-stt/tryout/worker`.
 - **Shared audio/video (`ShareActivity.kt`):** Accepts `audio/*` and `video/*`, decodes audio (`AudioDecoder.kt`), splits into ~5 min quiet-cut chunks (`AudioSplitter`, staying under OpenRouter's 25 MB limit), and copies to clipboard + History. Shared Yiddish asks "Is this recording in Yiddish?" and uses async PC jobs (`/api/job`, polled every 3 s to avoid Cloudflare's 125 s timeout) with `x-client: app-share`.
 
+## Type while you talk and the cancel X
+
+- **Type while you talk** (Settings, `type_while_talking`, off by default; Isaac, 2026-12-01): OpenRouter has no streaming speech-to-text, so `PauseSplitter` cuts cloud takes at 500 ms pauses and each piece is sent and typed in order while the person keeps talking. Silence is never sent: 400 ms is kept around speech and the rest of each pause is dropped; pieces without 250 ms of speech are not sent. It uses `SileroVad.kt`, Silero VAD v6 written in plain Kotlin (no ONNX Runtime, matches onnxruntime to 1e-6), whose 1.2 MB weights download from `models/silero-vad-v6.bin` on `main` only when the setting is turned on. Yiddish takes to the PC are not split. Loudness alone was tried and rejected (dropped about 10% of long pauses on 231 real app takes).
+- **Cancel X:** while recording, a light red X the mic's size sits one mic-width plus 64 dp below the mic (above it near the screen bottom). Tapping it stops and discards the take; in live mode, pieces already typed stay and pieces on their way are not typed.
+
 ## Dictation and History
 
 - Failed transcriptions (legit recordings, not too-short or empty-word answers) keep their audio in History (`filesDir/audio`) with Play, Save, Share, and retry. "Always save audio" (`always_save_audio`) keeps typed audio too; audio deletes with its entry after 24 h unless "Keep history forever" is on.

@@ -193,6 +193,41 @@ class MainActivity : AppCompatActivity() {
         languageRowSub = languageRow.findViewWithTag("subtitle")
         root.addView(languageRow)
 
+        // Isaac (2026-12-01), off by default: words are typed at each pause while you keep talking,
+        // and silent pauses are never sent (PauseSplitter). Turning it on downloads the 1.2 MB
+        // speech detector once (SileroVad), so the app stays the same size for everyone else.
+        val liveSwitch = MaterialSwitch(this).apply {
+            isChecked = prefs().getBoolean(WhisperAccessibilityService.PREF_LIVE, false)
+            isClickable = false
+        }
+        val liveSubtitle = "Types your words each time you pause. Silent pauses aren't sent"
+        lateinit var liveRow: LinearLayout
+        liveRow = settingsRow("Type while you talk", liveSubtitle, liveSwitch) {
+            val on = !liveSwitch.isChecked
+            val sub = liveRow.findViewWithTag<TextView>("subtitle")
+            if (!on || SileroVad.downloaded(this)) {
+                prefs().edit().putBoolean(WhisperAccessibilityService.PREF_LIVE, on).apply()
+                liveSwitch.isChecked = on
+                return@settingsRow
+            }
+            liveRow.isEnabled = false
+            sub.text = "Downloading (1.2 MB)..."
+            Thread {
+                val failed = SileroVad.download(this)
+                runOnUiThread {
+                    liveRow.isEnabled = true
+                    sub.text = liveSubtitle
+                    if (failed != null) {
+                        Toast.makeText(this, failed, Toast.LENGTH_LONG).show()
+                    } else {
+                        prefs().edit().putBoolean(WhisperAccessibilityService.PREF_LIVE, true).apply()
+                        liveSwitch.isChecked = true
+                    }
+                }
+            }.start()
+        }
+        root.addView(liveRow)
+
         // --- History ---
         root.addView(sectionHeader("History"))
         val historyRow = settingsRow("Transcription history", "") {

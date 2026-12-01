@@ -53,7 +53,16 @@ class WhisperAccessibilityService : AccessibilityService() {
         private const val COLOR_HIDE_TARGET_ON = 0x991C1C1E.toInt()
         private const val HIDE_TARGET_DP = 72
         private const val HIDE_TARGET_BOTTOM_DP = 80
+        /**
+         * The X that cancels a recording (Isaac, 2026-12-01): light red, as see-through as the idle
+         * mic and the same size, below the mic (above it near the bottom of the screen), with a
+         * gap wider than the mic itself so it isn't pressed by mistake.
+         */
+        private const val COLOR_CANCEL = 0x77F87171.toInt()
+        private const val CANCEL_GAP_DP = 64
 
+        /** Setting, off by default: type each piece at a pause while you keep talking (see PauseSplitter). */
+        const val PREF_LIVE = "type_while_talking"
         /** Setting: show the button when a text box has the cursor, not only with the keyboard open. */
         const val PREF_SHOW_WITH_CURSOR = "show_with_cursor"
         /** Apps where the button shows only with the keyboard open (dropped on the X there). */
@@ -94,12 +103,26 @@ class WhisperAccessibilityService : AccessibilityService() {
     private var spinner: ProgressBar? = null
     private var feedbackView: TextView? = null
     private var hideTargetView: TextView? = null
+    private var cancelView: FrameLayout? = null
+    private var cancelParams: WindowManager.LayoutParams? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var feedbackLayoutParams: WindowManager.LayoutParams? = null
     private var audioRecord: AudioRecord? = null
     private var pcmStream: ByteArrayOutputStream? = null
     /** The same recording, compressed while it records (cloud takes only, see OggOpus.Stream). */
     private var opusStream: OggOpus.Stream? = null
+
+    // "Type while you talk" (PREF_LIVE): each piece is sent at a pause and typed in order.
+    /** Cuts the take at pauses; null when the setting is off and for Yiddish takes. */
+    private var splitter: PauseSplitter? = null
+    /** Changes with every take and on cancel, so a piece still on its way from an earlier take is never typed. */
+    private var liveTake = 0
+    private var piecesSent = 0
+    private var piecesTyped = 0
+    /** Answers that came back before an earlier piece's, by piece number. Main thread only. */
+    private val pieceAnswers = HashMap<Int, Pair<ByteArray, CloudTranscription.Outcome>>()
+    /** The take was stopped and its last piece sent; the button waits for the remaining answers. */
+    private var liveStopped = false
     private val handler = Handler(Looper.getMainLooper())
     private val hideFeedback = Runnable {
         feedbackOutlivesTextBox = false
@@ -337,6 +360,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
         try {
             overlayView?.let { wm.updateViewLayout(it, params) }
+            placeCancel()
             val fp = feedbackLayoutParams
             val fv = feedbackView
             if (fp != null && fv != null) {
@@ -352,6 +376,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         // Turning the service off mid-recording used to leave the microphone recording in the
         // background, since the recording thread runs until the state leaves RECORDING.
         state = State.IDLE
+        liveTake++
         handler.removeCallbacksAndMessages(null)
         try { audioRecord?.stop() } catch (_: Exception) {}
         audioRecord?.release()
@@ -518,6 +543,7 @@ class WhisperAccessibilityService : AccessibilityService() {
                     params.x = startX + (ev.rawX - touchX).toInt()
                     params.y = startY + (ev.rawY - touchY).toInt()
                     wm.updateViewLayout(v, params)
+                    placeCancel()
                     feedbackLayoutParams?.let {
                         positionFeedback(it, params)
                         wm.updateViewLayout(feedbackView, it)
@@ -565,6 +591,26 @@ class WhisperAccessibilityService : AccessibilityService() {
             }
         }
 
+        val cancelIcon = TextView(ui).apply {
+            text = "✕"
+            textSize = 20f
+            gravity = Gravity.CENTER
+            setTextColor(0xFFFFFFFF.toInt())
+            background = circle(COLOR_CANCEL)
+        }
+        val cancel = FrameLayout(ui).apply {
+            addView(cancelIcon, FrameLayout.LayoutParams(buttonSize, buttonSize, Gravity.CENTER))
+            contentDescription = "Cancel recording"
+            visibility = View.GONE
+            setOnClickListener { cancelRecording() }
+        }
+        val cancelLayout = WindowManager.LayoutParams(
+            ringSize, ringSize,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.TOP or Gravity.START }
+
         val feedback = TextView(ui).apply {
             textSize = 13f
             setTextColor(0xFFFFFFFF.toInt())
@@ -587,13 +633,16 @@ class WhisperAccessibilityService : AccessibilityService() {
         positionFeedback(feedbackParams, params)
 
         if (android.os.Build.VERSION.SDK_INT >= 29) {
-            for (view in listOf(hideTarget, overlay, feedback)) view.isForceDarkAllowed = false
+            for (view in listOf(hideTarget, overlay, feedback, cancel)) view.isForceDarkAllowed = false
         }
         // Added first so the button is drawn above the X while you drag it there.
         wm.addView(hideTarget, targetParams)
+        wm.addView(cancel, cancelLayout)
         wm.addView(overlay, params)
         wm.addView(feedback, feedbackParams)
         hideTargetView = hideTarget
+        cancelView = cancel
+        cancelParams = cancelLayout
         overlayView = overlay
         button = img
         bars = levelBars
@@ -623,6 +672,11 @@ class WhisperAccessibilityService : AccessibilityService() {
             wm.removeView(it)
             hideTargetView = null
         }
+        cancelView?.let {
+            wm.removeView(it)
+            cancelView = null
+        }
+        cancelParams = null
         button = null
         bars = null
         spinner = null
@@ -645,6 +699,7 @@ class WhisperAccessibilityService : AccessibilityService() {
             button?.background = circle(color)
             button?.setImageResource(if (state == State.RETRY) R.drawable.ic_retry else R.drawable.ic_mic)
             applyKeepScreenOn()
+            showCancel(state == State.RECORDING)
         }
         // Every state change goes through here; once back to idle, hide again if the keyboard closed.
         scheduleVisibilityUpdate()
@@ -663,6 +718,32 @@ class WhisperAccessibilityService : AccessibilityService() {
             (getSystemService(WINDOW_SERVICE) as WindowManager).updateViewLayout(overlay, params)
         } catch (e: Exception) {
             Log.w(TAG, "Couldn't update keep-screen-on", e)
+        }
+    }
+
+    /** Shows the cancel X only while recording. Main thread. */
+    private fun showCancel(show: Boolean) {
+        val view = cancelView ?: return
+        val p = cancelParams ?: return
+        view.visibility = if (show) View.VISIBLE else View.GONE
+        p.flags = if (show) p.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                  else p.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        placeCancel()
+    }
+
+    /** Puts the cancel X under the mic, or over it when there's no room below. Main thread. */
+    private fun placeCancel() {
+        val view = cancelView ?: return
+        val p = cancelParams ?: return
+        val mic = layoutParams ?: return
+        val ringSize = (RING_DP * dp).toInt()
+        val step = ringSize + (CANCEL_GAP_DP * dp).toInt()
+        p.x = mic.x
+        p.y = if (mic.y + step + ringSize <= screenH) mic.y + step else maxOf(0, mic.y - step)
+        try {
+            (getSystemService(WINDOW_SERVICE) as WindowManager).updateViewLayout(view, p)
+        } catch (e: Exception) {
+            Log.w(TAG, "Couldn't move the cancel button", e)
         }
     }
 
@@ -880,12 +961,19 @@ class WhisperAccessibilityService : AccessibilityService() {
         val rec = audioRecord!!
         val out = ByteArrayOutputStream()
         pcmStream = out
+        // "Type while you talk": pieces are cut at pauses and compressed as they're sent. Without the
+        // speech detector's download, the take records the usual way.
+        val vad = if (!yiddish && prefs().getBoolean(PREF_LIVE, false)) SileroVad.weights(this)?.let { SileroVad(it) } else null
+        val split = vad?.let { v -> PauseSplitter { v.probability(it) } }
+        splitter = split
+        val take = ++liveTake
+        piecesSent = 0; piecesTyped = 0; pieceAnswers.clear(); liveStopped = false
         // Cloud takes compress while recording and open the upload connection now, so the text
         // comes back sooner after the stop. Yiddish takes go to the PC as WAV.
-        val opus = if (yiddish) null else OggOpus.Stream.start()
+        val opus = if (yiddish || split != null) null else OggOpus.Stream.start()
         opusStream = opus
         if (!yiddish) CloudTranscription.warm(this)
-        Analytics.track("recording_started", mapOf("via" to via))
+        Analytics.track("recording_started", mapOf("via" to via, "live" to (split != null)))
         yiddishTake = yiddish
         state = State.RECORDING
         setBusy(false)
@@ -900,7 +988,11 @@ class WhisperAccessibilityService : AccessibilityService() {
             while (state == State.RECORDING && audioRecord === rec) {
                 val n = rec.read(buf, 0, buf.size)
                 if (n > 0) {
-                    out.write(buf, 0, n)
+                    if (split != null) {
+                        for (piece in split.feed(buf, n)) handler.post { sendPiece(take, piece) }
+                    } else {
+                        out.write(buf, 0, n)
+                    }
                     opus?.write(buf, n)
                     bars?.setLevel(levelOf(buf, n))
                 } else if (n < 0) {
@@ -926,6 +1018,16 @@ class WhisperAccessibilityService : AccessibilityService() {
         audioRecord?.release()
         audioRecord = null
 
+        val split = splitter
+        if (split != null) {
+            splitter = null
+            pcmStream = null
+            liveStopped = true
+            split.finish()?.let { sendPiece(liveTake, it) }
+            if (piecesTyped == piecesSent) finishLive()
+            return
+        }
+
         val pcm = pcmStream?.toByteArray() ?: ByteArray(0)
         pcmStream = null
         val opus = opusStream
@@ -938,6 +1040,84 @@ class WhisperAccessibilityService : AccessibilityService() {
 
         // This fork is cloud-only; on-phone models aren't shipped.
         if (yiddishTake) transcribeYiddish(pcm) else transcribeApi(pcm, opus)
+    }
+
+    /** The X while recording: stops the microphone and throws the recording away (Isaac, 2026-12-01). */
+    private fun cancelRecording() {
+        if (state != State.RECORDING) return
+        state = State.IDLE
+        // Pieces already typed stay; pieces still on their way are not typed.
+        liveTake++
+        splitter = null
+        liveStopped = false
+        try { audioRecord?.stop() } catch (_: Exception) {}
+        audioRecord?.release()
+        audioRecord = null
+        pcmStream = null
+        opusStream?.cancel()
+        opusStream = null
+        stopPulse()
+        buzz()
+        Analytics.track("recording_canceled")
+        reset("Recording discarded")
+    }
+
+    /** Sends one piece of a "Type while you talk" take. Main thread. */
+    private fun sendPiece(take: Int, pcm: ByteArray) {
+        if (take != liveTake) return
+        val n = piecesSent++
+        if (!CloudTranscription.ready(this)) {
+            pieceAnswered(take, n, pcm, CloudTranscription.Outcome(null, "", null,
+                TranscriberClient.Result(null, CloudTranscription.NO_KEY)))
+            return
+        }
+        CloudTranscription.run(this, WavWriter.encode(pcm)) { o -> handler.post { pieceAnswered(take, n, pcm, o) } }
+    }
+
+    /** Types each answer once every piece before it is typed, so the words stay in the order spoken. */
+    private fun pieceAnswered(take: Int, n: Int, pcm: ByteArray, o: CloudTranscription.Outcome) {
+        if (take != liveTake) return
+        pieceAnswers[n] = pcm to o
+        while (true) {
+            val (audio, answer) = pieceAnswers.remove(piecesTyped) ?: break
+            piecesTyped++
+            typePiece(audio, answer)
+        }
+        if (liveStopped && piecesTyped == piecesSent) finishLive()
+    }
+
+    private fun typePiece(pcm: ByteArray, o: CloudTranscription.Outcome) {
+        val text = o.text
+        if (text != null) {
+            o.notice?.let { showFeedback(it, 4000) }
+            historyWriter.execute {
+                try {
+                    if (HistoryStore.alwaysSaveAudio(this)) HistoryStore.addWithAudio(this, System.currentTimeMillis(), pcm, text, o.model)
+                    else HistoryStore.add(this, text, o.model)
+                } catch (e: Exception) { Log.w(TAG, "Couldn't save to history", e) }
+            }
+            injectText(text)
+            return
+        }
+        val result = o.failure ?: return
+        // A piece the model heard no words in is left out quietly.
+        if (CloudTranscription.trackFailure(o.model, result)) return
+        // Kept in History with its audio, where it can be sent again.
+        val msg = result.error ?: NO_WORDS
+        val time = System.currentTimeMillis()
+        historyWriter.execute { HistoryStore.addWithAudio(this, time, pcm, "", o.model, msg) }
+        // Out of time: later pieces would be refused too, so the recording stops.
+        if (result.errorCode in FreeMinutes.OUT_CODES && state == State.RECORDING) stopAndTranscribe()
+        val say = { showFeedback("$msg\nSaved in History.", 4000) }
+        if (!SubscribeSheet.offer(this, msg) { say() }) say()
+    }
+
+    private fun finishLive() {
+        liveStopped = false
+        if (piecesSent == 0) { reset("No speech heard. Nothing was sent."); return }
+        state = State.IDLE
+        setBusy(false)
+        setAppearance(COLOR_IDLE)
     }
 
     /** A Yiddish take: the Yiddish model on Isaac's PC (see [YiddishServer]). */
