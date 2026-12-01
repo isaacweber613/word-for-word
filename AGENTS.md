@@ -9,7 +9,7 @@ Prompts started in this workspace can target this repo or any of the sibling pro
 - **Word for Word** (`.`, GitHub `isaacweber613/word-for-word`, public, branch `main`): Android dictation app (`app/`) and Cloudflare Worker (`server/`). Docs: `AGENTS.md`, `AGENTS.local.md` (local only), `docs/bus-guide/README.md`.
 - **yiddishvoicetotext.com** (`../yiddishvoicetotext`, GitHub `isaacweber613/yiddishvoicetotext`, private, branch `master`): Paid Yiddish speech-to-text website (`site/` Cloudflare Worker, `backup/` Modal GPU + Opus workers, Word for Word Admin tabs). Docs: `README.md`, `docs/bus-guide/README.md`.
 - **Yiddish speech-to-text** (`../yiddish-stt`, GitHub `isaacweber613/yiddish-stt`, private, branch `main`): STT training/eval pipeline (`scripts/`, `eval/`), PC model server & `yiddishtry` Worker (`tryout/`), and recorder (`recorder/`). Docs: `AGENTS.md`, `docs/TRAINING.md`, `docs/SETTINGS.md`, `docs/bus-guide/README.md`.
-- **Yiddish text-to-speech** (`../yiddish-stt/tts`, inside `isaacweber613/yiddish-stt`, data in `D:/yiddish-stt/tts`): F5-TTS base + Isaac's voice training, evaluation, and packaging. Docs: `../yiddish-stt/tts/README.md`.
+- **Yiddish text-to-speech** (`../yiddish-stt/tts`, inside `isaacweber613/yiddish-stt`, data in `E:/yiddish-stt/tts`): F5-TTS base + Isaac's voice training, evaluation, and packaging. Docs: `../yiddish-stt/tts/README.md`.
 
 ## Builds and flavors
 
@@ -69,7 +69,7 @@ Implemented in `src/play/.../Billing.kt` (no-op stand-in in `src/github/`).
 
 ## Yiddish takes and shared media
 
-- **Yiddish dictation (`YiddishServer.kt`, Play build only):** With Yiddish selected, long-pressing the idle mic or pressing "Yiddish shortcut keys" sends WAV to the `yiddishtry` Worker (`yiddish-stt/tryout/`) -> Isaac's PC (`ivrit.ai yi-whisper-large-v3`, saved to `D:/yiddish-stt/takes`). Quick tap / normal shortcut sends to the cloud model with Auto language. GitHub builds treat Yiddish as a normal cloud language.
+- **Yiddish dictation (`YiddishServer.kt`, Play build only):** With Yiddish selected, long-pressing the idle mic or pressing "Yiddish shortcut keys" sends WAV to the `yiddishtry` Worker (`yiddish-stt/tryout/`) -> Isaac's PC (`ivrit.ai yi-whisper-large-v3`, saved to `E:/yiddish-stt/takes`). Quick tap / normal shortcut sends to the cloud model with Auto language. GitHub builds treat Yiddish as a normal cloud language.
 - **Fallback:** If the PC is off (503/unreachable), falls back to the cloud model with Auto language and says so. **Never stop the PC model server to test.**
 - **Authorization and holds:** `yiddishtry` calls this Worker's RPC `Yiddish` (`WFW` binding) with `X-Device-Id` + `X-Device-Token`. Requires Play Integrity and remaining time (counts 2x, reserved in `yiddish_takes`, 210 s expiry); no phone is exempt. Deploy order for RPC changes: D1 migrations -> `server/` -> `yiddish-stt/tryout/worker`.
 - **Shared audio/video (`ShareActivity.kt`):** Accepts `audio/*` and `video/*`, decodes audio (`AudioDecoder.kt`), splits into ~5 min quiet-cut chunks (`AudioSplitter`, staying under OpenRouter's 25 MB limit), and copies to clipboard + History. Shared Yiddish asks "Is this recording in Yiddish?" and uses async PC jobs (`/api/job`, polled every 3 s to avoid Cloudflare's 125 s timeout) with `x-client: app-share`.
