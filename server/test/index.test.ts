@@ -741,7 +741,7 @@ describe("transcription server", () => {
       const res = await handle(new Request("https://nuchemweber.com/.well-known/assetlinks.json"), env, memoryStore().store, now, ok);
       const links = await res.json() as { target: { package_name: string; sha256_cert_fingerprints: string[] } }[];
       expect(links[0].target.package_name).toBe("com.isaacweber.wordforword");
-      expect(links[0].target.sha256_cert_fingerprints).toHaveLength(2);
+      expect(links[0].target.sha256_cert_fingerprints).toHaveLength(3);
     });
   });
 

@@ -241,12 +241,15 @@ export function planSeconds(responseText: string, length: number, model: ModelCh
 
 /**
  * Lets Android open access links in the app without asking (developer.android.com/training/app-links):
- * the Play signing key (Play Console, App signing) and the debug key the GitHub builds are signed with.
+ * the Play signing keys (Play Console, App signing) and the debug key the GitHub builds are signed with.
+ * Play shows a newer app signing key in use (D3:6A..., seen 2026-11-30) next to the previous one (BC:1E...),
+ * which Play's own suggested file still lists; both stay, so installs signed with either open the links.
  */
 export const ASSET_LINKS = [{
   relation: ["delegate_permission/common.handle_all_urls"],
   target: { namespace: "android_app", package_name: PACKAGE, sha256_cert_fingerprints: [
     "BC:1E:48:02:CE:65:93:3E:45:B8:C8:91:E6:35:48:1D:96:EE:A8:9E:DD:97:7D:1D:4A:6F:EA:D3:94:3F:2C:ED",
+    "D3:6A:BC:C3:C6:64:16:E1:B4:EA:FD:60:65:D4:22:F9:6D:97:5C:97:A8:D4:29:B2:FE:40:8B:B3:BF:12:A9:FC",
     "90:79:A6:C7:E6:E9:72:77:33:3F:A5:92:8B:24:73:F6:F4:0F:00:22:FD:AF:50:14:CC:3D:25:F4:56:F5:BE:1A",
   ] },
 }];
