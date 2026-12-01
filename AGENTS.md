@@ -2,6 +2,15 @@
 
 > **Full handover guide:** See [`docs/bus-guide/README.md`](docs/bus-guide/README.md) for architecture diagrams, complete codebase map, ADRs, operations runbook, roadmap, and onboarding checklist.
 
+## Related projects (cross-repo prompts welcome)
+
+Prompts started in this workspace can target this repo or any of the sibling projects below (each keeps its own folder and GitHub repo). When asked to audit, check, or change "all of it" or work on one of them, read that project's entry doc first and commit/deploy each repo under its own workflow:
+
+- **Word for Word** (`.`, GitHub `isaacweber613/word-for-word`, public, branch `main`): Android dictation app (`app/`) and Cloudflare Worker (`server/`). Docs: `AGENTS.md`, `AGENTS.local.md` (local only), `docs/bus-guide/README.md`.
+- **yiddishvoicetotext.com** (`../yiddishvoicetotext`, GitHub `isaacweber613/yiddishvoicetotext`, private, branch `master`): Paid Yiddish speech-to-text website (`site/` Cloudflare Worker, `backup/` Modal GPU + Opus workers, Word for Word Admin tabs). Docs: `README.md`, `docs/bus-guide/README.md`.
+- **Yiddish speech-to-text** (`../yiddish-stt`, GitHub `isaacweber613/yiddish-stt`, private, branch `main`): STT training/eval pipeline (`scripts/`, `eval/`), PC model server & `yiddishtry` Worker (`tryout/`), and recorder (`recorder/`). Docs: `AGENTS.md`, `docs/TRAINING.md`, `docs/SETTINGS.md`, `docs/bus-guide/README.md`.
+- **Yiddish text-to-speech** (`../yiddish-stt/tts`, inside `isaacweber613/yiddish-stt`, data in `D:/yiddish-stt/tts`): F5-TTS base + Isaac's voice training, evaluation, and packaging. Docs: `../yiddish-stt/tts/README.md`.
+
 ## Builds and flavors
 
 Three flavors in `app/build.gradle.kts`, all Android 6+ (`minSdk = 23` for PostHog) with the keyboard shortcut:
