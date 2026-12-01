@@ -1,5 +1,7 @@
 # Word for Word: agent notes
 
+> **Full handover guide:** See [`docs/bus-guide/README.md`](docs/bus-guide/README.md) for architecture diagrams, complete codebase map, ADRs, operations runbook, roadmap, and onboarding checklist.
+
 ## Builds and flavors
 
 Three flavors in `app/build.gradle.kts`, all Android 6+ (`minSdk = 23` for PostHog) with the keyboard shortcut:

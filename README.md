@@ -38,6 +38,10 @@ Download **`WordForWord.apk`** from the [latest release](https://github.com/isaa
 
 Word for Word uses Android's Accessibility service only to type dictated text into the focused box and watch for your optional keyboard shortcut. Audio goes from your phone to OpenRouter with no Word for Word server in between (optional Yiddish dictation uses a separate server). See [PRIVACY.md](PRIVACY.md) for the full policy.
 
+## Maintainer & Architecture Guide
+
+See [docs/bus-guide/README.md](docs/bus-guide/README.md) for the full architecture diagrams, codebase reference, design decisions, operations runbook, and roadmap.
+
 ---
 
 Licensed under Apache 2.0 ([LICENSE](LICENSE)).

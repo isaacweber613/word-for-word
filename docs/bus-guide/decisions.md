@@ -1,0 +1,83 @@
+# Key Decisions & Invariants ("Why It's Built This Way")
+
+This file records the major architectural decisions found in git history, `AGENTS.md`, and code comments—along with the non-negotiable invariants future changes must preserve.
+
+## Architectural Decision Records (ADRs)
+
+### ADR-01: Cloud-Only, Verbatim-First Fork
+- **Decision:** Forked from `kafkasl/phone-whisper` into a cloud-only dictation app that inserts the speech model's exact words without LLM post-processing.
+- **Why:** Keeps APK size small (no on-device Sherpa-ONNX `.so` binaries or multi-hundred-MB local models) and guarantees zero AI rewording.
+- **Implementation detail:** `MainActivity.onCreate()` explicitly resets `use_local = false` and `use_post_processing = false` and hides those UI sections; legacy upstream files (`LocalTranscriber.kt`, `PostProcessor.kt`, `com/k2fsa/sherpa/onnx/`) remain in-tree to minimize fork diff churn.
+
+### ADR-02: Three Product Flavors (`browser`, `selfInstall`, `play`)
+- **Decision:** Build three flavors from one codebase, differing in update mechanism, Play Billing, Play Integrity, and Play compliance UI.
+- **Why:**
+  - Google Play bans apps that check for or install their own updates (`play` sets `BuildConfig.UPDATES = false`).
+  - Declaring `REQUEST_INSTALL_PACKAGES` alongside `AccessibilityService` causes Google Play Protect to flag sideloaded APKs as harmful. Putting `REQUEST_INSTALL_PACKAGES` *only* in `src/selfInstall/AndroidManifest.xml` lets `browser` (`WordForWord.apk`) install cleanly without Play Protect blocks while keeping in-app updates available for users who want `WordForWordSelfUpdate.apk`.
+- **Invariant:** Every feature change ships to all three flavors, and every GitHub release attaches both `WordForWord.apk` and `WordForWordSelfUpdate.apk` with exact filenames (each flavor's `Updater` looks up `BuildConfig.APK_NAME`).
+
+### ADR-03: Separate Signing Keys for GitHub vs. Google Play
+- **Decision:** GitHub APKs continue to be signed with the developer debug keystore; Google Play AABs are signed with the private upload keystore (`keystore.properties`) and re-signed by Play App Signing.
+- **Why:** Existing GitHub installs cannot upgrade over a different signing key without uninstalling and losing local settings/history. Both signing certificate SHA-256 fingerprints are listed in `ASSET_LINKS` (`server/src/index.ts`) so Android App Links work on both distributions.
+
+### ADR-04: Streaming Ogg Opus via Custom `OggWriter.kt` + `<50 ms` Post-Stop Gate (0.9.6–0.9.9)
+- **Decision:** Compress speech to 24 kbps Ogg Opus *while recording* (`OggOpus.Stream`) using Android's `MediaCodec` + a custom pure-Kotlin RFC 7845 muxer (`OggWriter.kt`), warm the HTTP connection on record start (`CloudTranscription.warm`), and gate every GitHub release with `AfterStopSpeedTest`.
+- **Why:**
+  - Uncompressed WAV was 12× larger (~440 KB vs ~38 KB for 14 s), stalling on weak cellular networks.
+  - Microsoft MAI-Transcribe 2 rejected Android's native `MediaMuxer` Ogg output as malformed (2026-11-19), whereas RFC-compliant pages from `OggWriter` work across all 4 built-in OpenRouter models.
+  - Compressing *after* stopping took ~7 s on real hardware in 0.9.7–0.9.8 (caused by `dequeueOutputBuffer` 10 ms waits per slice). Streaming during speech dropped post-stop work to ~14–24 ms; `AfterStopSpeedTest` enforces `<50 ms` on both compression finish and stop-to-first-upload-byte.
+
+### ADR-05: Android 13+ IME `commitText` Without Read-Back (0.9.22–0.9.25)
+- **Decision:** On Android 13+ (`SDK_INT >= 33`), `WhisperAccessibilityService.injectText()` types directly via `inputMethod.currentInputConnection.commitText()` (`flagInputMethodEditor`) with **no read-back check**. Older Android or missing input connections fall back to `ACTION_SET_TEXT` followed by an immediate synchronous `checkTextLanded()` read-back; if dropped, copy to clipboard with `"Couldn't type here. Copied to clipboard and saved to history"`.
+- **Why:**
+  - Some custom boxes (notably Grok in X, 2026-11-29) reported success to `ACTION_SET_TEXT` while silently dropping the text, whereas keyboard typing / Gboard paste worked.
+  - In `0.9.24`, reading back the text box right after `commitText` caused false-positive clipboard copies and error banners in Telegram even though the words landed fine. `0.9.25` removed read-back for `commitText` (any box dropping IME `commitText` would break normal keyboards too).
+  - Fixed sleeps/delays before verification were explicitly rejected (no artificial waits).
+
+### ADR-06: Play Integrity (`MEETS_BASIC_INTEGRITY`) + Stateless HMAC Device Tokens (0.9.11, 0.9.17)
+- **Decision:** Require `PLAY_RECOGNIZED` + at least `MEETS_BASIC_INTEGRITY` on `POST /v1/register`, issue an HMAC-SHA256 `X-Device-Token`, and log failures (at most once per app start) to D1 `failed_checks`.
+- **Why:** Prevents trivial spoofing of free minutes from scripts against this open-source repo, while `MEETS_BASIC_INTEGRITY` still allows GrapheneOS and rooted phones. Devices that fail Play Integrity can be granted monthly hours individually via the Admin Failed checks page (stored in `grants.device`).
+
+### ADR-07: Access Links Instead of Google Sign-In (0.9.15–0.9.20)
+- **Decision:** Grant non-subscribed hours exclusively via tappable Android App Links (`https://nuchemweber.com/wordforword/a/?c=<code>`), with fallback page `docs/a/index.html` → `wordforword://a/<code>`. No Google Sign-In, and no Settings row to type an access code in any build.
+- **Why:** Google Sign-In was rejected (0.9.16) because users question why a dictation app with no accounts asks for Google Sign-In. Manual code entry was removed from GitHub builds in 0.9.20 to match Play and keep the UX simple.
+
+### ADR-08: Plan-Second Billing, Atomic Upfront Holds & Lazy Play Verification (0.9.10–0.9.19, PR #1 & #2)
+- **Decision:**
+  - Products: `monthly` (US$2.99/mo → 10 hr/mo, 7-day grace, 53-day account hold) and `extra_hours_4` (US$0.99 → 4 hr, never expire, usable only while subscribed). Keep Google's `.99` rounding.
+  - Count usage in plan seconds from OpenRouter `usage.cost` (`$0.10/hr` free, `$0.15/hr` paid/given; Yiddish takes count `2x`).
+  - Reserve estimated audio duration upfront in D1 (`recording_holds` / `yiddish_takes`) inside a single atomic `db.batch()`, settle actual cost in `ctx.waitUntil()`, and auto-expire orphaned holds on the device's next request (`RECORDING_RUNS_MS = 100 s`, `TAKE_RUNS_MS = 210 s`).
+  - Verify subscriptions lazily on expiry + daily in the background via Android Publisher `subscriptionsv2`, and check top-up refunds daily via Voided Purchases API (plus individual `productState` checks for top-ups untouched >30 days). No Pub/Sub Real-Time Developer Notifications (RTDN) infrastructure.
+- **Why:**
+  - Upfront holds close concurrent burst-exhaustion attacks on the last second of any bucket.
+  - Grace periods keep counting in the prior billing `period` (`usagePeriod()` in `store.ts`) because Google advances `expiryTime` during unpaid grace—preventing free 10-hour resets before payment clears.
+  - FIFO top-up clawback (`takeBackTopups` SQL in `store.ts`) ensures refunding an already-consumed older top-up cannot steal hours from a newer top-up.
+  - Voiding/revoking a subscription (`EXPIRED`, `ON_HOLD`, `PAUSED`, `PENDING`, `PENDING_PURCHASE_CANCELED`, `GONE`) revokes access immediately even if a stored `expiry` is still in the future.
+
+### ADR-09: Packet-Level Audio Length & Strict Forwarded Body (PR #2, 2026-11-25)
+- **Decision:** Compute recording duration in `server/src/index.ts:audioLength()` by parsing Opus TOC bytes / WAV headers rather than estimating from byte count, reject WAVs containing 2+ IEC 61937 S/PDIF sync words (`0x72 0xF8 0x1F 0x4E`) in the first 64 KB, and forward only allowlisted JSON fields (`forwardedBody`) to OpenRouter.
+- **Why:** Adversarial review demonstrated that silent/crafted Opus packets can be 12–24× smaller per second than speech (bypassing byte-based holds), S/PDIF bursts inside a small PCM WAV could cause `ffmpeg` to decode 15 s of compressed audio from a 2.1 s-sized WAV, and raw JSON pass-through allowed clients to abuse OpenRouter provider options or remote URL fetching.
+
+### ADR-10: Minimal Play-Only Compliance UI & Non-Trader Geography
+- **Decision:** Include Play-mandated disclosures and links (`Privacy policy` row, `Yiddish training` consent dialog, `Accessibility` disclosure) **only** in the `play` flavor (`BuildConfig.FLAVOR == "play"`). Exclude the EEA and UK from Play distribution while operating as a non-trader.
+- **Why:** Keeps GitHub builds uncluttered and avoids displaying the developer's home address (Google's trader rule requires publishing a public physical address for paid apps in EEA/UK). Do not add extra consent dialogs (e.g., for normal cloud dictation) or settings rows unless Play review explicitly rejects without them.
+
+### ADR-11: Failed Audio Kept in History; No Edit-Tracking for Yiddish (0.9.3, 0.9.13)
+- **Decision:** Keep failed transcription audio in `HistoryStore` (with Play/Save/Share and retry) so users never lose speech due to network/quota failures. Stop watching `TYPE_VIEW_TEXT_CHANGED` or uploading user corrections after Yiddish takes (removed in 0.9.3).
+- **Why:** Eliminates silent speech loss while simplifying Accessibility privacy guarantees ("reads only the focused text box, never saves or shares it").
+
+---
+
+## Hard Invariants ("NEVER Break These")
+
+1. **No text-box content or user words in logs or analytics:** Never log `node.text`, `node.contentDescription`, transcripts, or access-link URLs. Keep `Analytics` `captureDeepLinks = false` and `sessionReplay = false`.
+2. **APK size gate:** Measure before/after APK or installed size for any dependency or asset change. Up to `+5%`: report sizes; over `+5%`: stop and wait for maintainer approval before shipping.
+3. **Never add `REQUEST_INSTALL_PACKAGES` to `main`, `browser`, or `play`:** It belongs strictly in `app/src/selfInstall/AndroidManifest.xml`.
+4. **Never set `-PserviceUrl` on release builds:** Releases must always point to production `word-for-word.ynbsd6242.workers.dev`.
+5. **Respect `<50 ms` post-stop speed gate:** `AfterStopSpeedTest` must pass on emulator before any GitHub release. Never regress to blocking post-stop Ogg encoding or remove connection warming.
+6. **Leave model selection & benchmarking to the maintainer:** Do not change D1 `models` choices or push unsolicited model changes.
+7. **Keep Play release notes user-facing and Yiddish-free:** Describe user benefits only; never mention developer hardware/PCs, server locations, or Yiddish in Play Store release notes.
+8. **Preserve GitHub APK asset names & debug-key signing:** `WordForWord.apk` and `WordForWordSelfUpdate.apk` must keep their exact names and signing key so existing users can upgrade in place.
+9. **Always deploy D1 migrations before Worker code, and `server/` before `yiddishtry`:** `store.ts` gracefully tolerates missing hold tables during rollout (`noTable`), but schema changes must land first.
+10. **Never clamp `credit` to `0` inside `charge()` / `settle()`:** Negative `credit` balances during concurrent holds prevent creating phantom hours when another hold releases; only `addTopup()` floors from `0`.
+11. **Do not stop the live PC Yiddish model server to test fallback:** Use Miniflare (`local.test.ts` / `yiddish-e2e.test.ts`) or preview deployments instead.

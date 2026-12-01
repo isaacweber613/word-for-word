@@ -1,0 +1,199 @@
+# System Architecture & Diagrams
+
+## 1. System Topology & Deployment
+
+Word for Word spans three flavors of one Android codebase, two Cloudflare Workers in this repo (`word-for-word` API and `word-for-word-site` static assets), one Cloudflare D1 database, and an external Yiddish transcription Worker (`yiddishtry`) that communicates with `word-for-word` over a Cloudflare Service Binding RPC (`Yiddish` entrypoint).
+
+```mermaid
+flowchart TD
+    subgraph Phone["Android Device (Android 6+, minSdk 23, arm64-v8a)"]
+        App["Word for Word App\nMainActivity / HistoryActivity / ShareActivity / SubscribeActivity"]
+        Svc["WhisperAccessibilityService\nFloating Mic + Key Shortcut + AudioRecord + OggOpus.Stream"]
+        Local["Private App Storage\nSharedPreferences + filesDir/history.json + filesDir/audio/"]
+        App <--> Local
+        Svc <--> Local
+    end
+
+    subgraph Flavors["Build Flavors"]
+        Play["play (.aab)\nFree minutes + Play Billing + Play Integrity\nNo self-updater"]
+        Browser["browser (WordForWord.apk)\nOwn API key or Access Link\nOpens GitHub APK in browser"]
+        Self["selfInstall (WordForWordSelfUpdate.apk)\nOwn API key or Access Link\nPackageInstaller self-updater"]
+    end
+
+    Flavors -.-> Phone
+
+    subgraph CF["Cloudflare Edge"]
+        ApiWorker["Worker: word-for-word\nserver/src/worker.ts & index.ts\nHTTP /v1/* + assetlinks.json + RPC Yiddish"]
+        D1[("Cloudflare D1\nword-for-word\n12 SQLite tables")]
+        SiteWorker["Worker: word-for-word-site\nsite/wrangler.jsonc\nServes docs/ at /wordforword*"]
+        YiddishWorker["External Worker: yiddishtry\nSeparate repo\nCalls word-for-word via WFW RPC"]
+        ApiWorker <--> D1
+        YiddishWorker <-->|"Service Binding RPC\ncheck / charge / release / refund"| ApiWorker
+    end
+
+    subgraph External["External Services"]
+        OpenRouter["OpenRouter Speech API\n/api/v1/audio/transcriptions"]
+        GooglePlay["Google Play APIs\nPlay Integrity + Android Publisher v3"]
+        PostHog["PostHog Analytics\nAnonymous counts only"]
+        YiddishHost["Yiddish Model Backends\nDeveloper PC + Modal cloud fallback"]
+        AdminSite["Admin Dashboard (External)\nyiddishvoicetotext.com\nReads/writes D1 models, grants, failed_checks"]
+        GitHub["GitHub Releases & Pages\nAPKs + privacy policy"]
+    end
+
+    Svc -->|"Own OpenRouter key\nDirect HTTPS"| OpenRouter
+    Svc -->|"Play build (no key) or Access Code\nHTTPS /v1/transcriptions"| ApiWorker
+    App -->|"Usage / Purchases / Register\nHTTPS /v1/*"| ApiWorker
+    Svc -->|"Yiddish hold / shortcut (WAV)\nHTTPS /api/transcribe & /api/warm"| YiddishWorker
+    App -->|"Shared Yiddish file\nHTTPS /api/job & /api/job/status"| YiddishWorker
+    App -->|"GitHub builds update check"| GitHub
+    Phone -->|"Optional anonymous telemetry"| PostHog
+
+    ApiWorker -->|"Proxied audio + model selection"| OpenRouter
+    ApiWorker -->|"Verify subscriptions, top-ups,\nvoided purchases & Play Integrity"| GooglePlay
+    YiddishWorker --> YiddishHost
+    AdminSite <--> D1
+```
+
+## 2. Core Dictation, Hold & Text Insertion Flow
+
+This sequence shows the critical path for a cloud dictation through Word for Word's server (the Play build with no user API key, or any build using an access link). Note how connection warming and Opus encoding overlap speech so post-stop latency stays under 50 ms.
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant Svc as WhisperAccessibilityService
+    participant Enc as OggOpus.Stream + OggWriter
+    participant Client as CloudTranscription / TranscriberClient
+    participant Worker as Cloudflare Worker (word-for-word)
+    participant D1 as Cloudflare D1
+    participant OR as OpenRouter STT
+
+    User->>Svc: Tap floating mic (or physical shortcut)
+    Svc->>Svc: Start AudioRecord (16 kHz, 16-bit mono PCM)
+    Svc->>Enc: OggOpus.Stream.start() (Android 10+)
+    Svc->>Client: CloudTranscription.warm() -> HEAD request + FreeMinutes.registerSoon()
+    loop While speaking
+        Svc->>Enc: Feed PCM chunks -> Opus packets on background thread
+    end
+
+    User->>Svc: Tap mic again (stop)
+    Svc->>Enc: stream.finish() -> RFC 7845 Ogg Opus bytes (<50 ms)
+    Svc->>Client: CloudTranscription.run(wav, opusStream)
+    Client->>Worker: POST /v1/transcriptions (base64 Ogg, X-Device-Id, X-Device-Token, X-Access-Code)
+
+    Worker->>Worker: Validate base64 & measure audioLength(ogg/wav) from packets
+    Worker->>D1: store.account() -> expire stale holds (>100s / >210s) & load usage/grant/sub/credit/models
+    Worker->>Worker: Verify X-Device-Token (HMAC) or valid grant
+    Worker->>D1: store.reserve(hold, limit) -> atomic upsert + INSERT recording_holds
+    alt Out of time (402)
+        Worker-->>Client: 402 (free_minutes_used / hours_used / given_hours_used)
+        Client->>Client: Billing.sync() retry once; else failWithRetry + SubscribeSheet
+    else Hold acquired
+        loop Main model, then up to 2 backups on 404/408/429/5xx
+            Worker->>OR: POST /api/v1/audio/transcriptions (forwardedBody allowlist only)
+            OR-->>Worker: JSON transcript + usage.seconds + usage.cost
+        end
+        Worker->>Worker: ctx.waitUntil(store.settle(hold, planSeconds))
+        Worker-->>Client: 200 JSON + X-Model header
+        par Async settlement
+            Worker->>D1: Reconcile charged - held & DELETE recording_holds
+        end
+        Client-->>Svc: Outcome(text, model)
+        Svc->>Svc: Save to HistoryStore (single-thread executor)
+        alt Android 13+ with currentInputConnection
+            Svc->>User: inputMethod.currentInputConnection.commitText() (no read-back)
+        else Older Android or no IME connection
+            Svc->>User: ACTION_SET_TEXT -> immediate checkTextLanded()
+            opt Text dropped by target app
+                Svc->>User: Copy to clipboard + "Couldn't type here"
+            end
+        end
+    end
+```
+
+## 3. Billing Buckets & Plan-Second Accounting
+
+```mermaid
+flowchart LR
+    Req["Incoming Recording or Yiddish Take"] --> Check1{"Valid Access Code\nor Device Grant\nwith time left?"}
+    Check1 -- Yes --> B1["1. grant (grant_usage)\nPaid models, $0.15/hr base\nStands in for Play Integrity"]
+    Check1 -- No --> Auth{"Valid HMAC\nX-Device-Token?"}
+    Auth -- No --> Deny["403 / 426 device_unverified"]
+    Auth -- Yes --> Check2{"Free minutes left?\n(< 1800 plan sec/mo)"}
+    Check2 -- Yes --> B2["2. free (usage)\n$0.10/hr base\n(Subscribers still get paid models)"]
+    Check2 -- No --> Check3{"Subscribed AND\nsub used < 36,000 s?"}
+    Check3 -- Yes --> B3["3. sub (subscription_usage)\n10 hr/paid month, $0.15/hr base"]
+    Check3 -- No --> Check4{"Subscribed AND\ncredit > 0?"}
+    Check4 -- Yes --> B4["4. credit (credit)\n4 hr top-ups, never expire,\nusable only while subscribed"]
+    Check4 -- No --> Out["402 Out of time\nfree_minutes_used / hours_used / given_hours_used"]
+```
+
+- **Plan seconds formula (`server/src/index.ts:planSeconds`):**
+  `max(audioSeconds, usage.cost / base * 3600)` where `base` is `$0.10/hr` for `free` and `$0.15/hr` for `grant`/`sub`/`credit`. Models at or under the base rate count 1:1; pricier models consume plan seconds proportionally faster.
+- **Yiddish weighting (`YIDDISH_WEIGHT = 2`):** Every second of Yiddish audio counts for 2 plan seconds across whichever bucket pays.
+
+## 4. Data Model & Storage
+
+### 4.1 Cloudflare D1 Database (`server/schema.sql`)
+
+All 12 tables live in D1 database `word-for-word`:
+
+| Table | Primary Key / Indexes | Purpose |
+| --- | --- | --- |
+| `usage` | `(device, month)` | Monthly UTC (`"YYYY-MM"`) free plan seconds used per hashed device ID. |
+| `models` | `tier` (`"free"` \| `"paid"`) | JSON array `[{"id": "...", "per_hour": 0.1}, ...]` of primary + backup OpenRouter models. Managed via external Admin UI; defaults to `DEFAULT_MODELS` in `store.ts`. |
+| `subscriptions` | `token` | Google Play subscription purchase tokens with `product`, `expiry` (ms), `state` (`ACTIVE`, `IN_GRACE_PERIOD`, `ON_HOLD`, `PAUSED`, `CANCELED`, `EXPIRED`, `PENDING`, `GONE`), `checked` (ms), and `period` (billing cycle anchor). |
+| `subscription_devices` | `(device, token)` | Many-to-many map linking a Google account's subscription across multiple phones. |
+| `subscription_usage` | `(token, period)` | Plan seconds used per subscription per paid billing period (`period = coalesce(s.period, s.expiry)`). |
+| `credit` | `device` | Remaining bought top-up plan seconds per device (can dip slightly below 0 on final overrunning recording; `addTopup` floors from 0). |
+| `topups` | `token` | Deduplication and refund-tracking log for `extra_hours_4` purchases (`device`, `seconds`, `created_at`, `checked`, `voided`). |
+| `grants` | `id` (`UNIQUE(code)`, `UNIQUE(lower(who))`, `UNIQUE(device)`) | Access-link grants (12-char alphanumeric `code`) and Failed-checks device-specific grants (`device` set). `seconds = NULL` means unlimited. |
+| `grant_usage` | `(grant_id, month)` | Monthly UTC plan seconds consumed across all phones using a grant. |
+| `yiddish_takes` | `take` (idx: `job`, `(device, state)`) | Upfront hold & settlement ledger for Yiddish takes (`held`, `charged`, `released`, `expired`, `refunded`). Expires after `TAKE_RUNS_MS` (210 s). |
+| `recording_holds` | `id` (idx: `(device, state)`) | Upfront hold & settlement ledger for OpenRouter recordings (`held`, `expired`, deleted on `settled`). Expires after `RECORDING_RUNS_MS` (100 s). |
+| `failed_checks` | `device` | Telemetry of Play Integrity failures (`model`, `android`, `app_version`, `reason`, `first_seen`, `last_seen`, `count`). Deleted when device later passes (unless granted hours). |
+
+### 4.2 On-Device Storage (Android Private App Directory)
+
+`android:allowBackup="false"` is set in `AndroidManifest.xml` so Android Auto Backup never copies API keys, device tokens, or transcripts off the phone.
+
+| Store | Location | Contents |
+| --- | --- | --- |
+| **Main preferences** | `SharedPreferences("phonewhisper")` | `api_key`, `cloud_model`, `custom_models`, `verbatim`, `language`, `vibrate`, `analytics`, `keep_history_forever`, `always_save_audio`, `show_with_cursor`, `cursor_hidden_apps`, `known_placeholders`, `shortcut_enabled`, `shortcut_keys`, `shortcut_yiddish_keys`, `shortcut_hold_ms`, `shortcut_block_key`, `acc_disclosure_agreed`, `acc_setup_phase`, `yiddish_training_consent`, `yiddish_install`, `device_token`, `access_code`, `access_who`, `plan_subscribed`, `plan_out`, `plan_out_month`. |
+| **Button positions** | `SharedPreferences("button_positions")` | Per-package overlay edge and vertical fraction (`"L,0.5"` or `"R,0.5"`). |
+| **Transcription history** | `filesDir/history.json` | JSON array of `{time, text, model, audio?, error?}` entries, atomically written via `.tmp` rename. Pruned at 24 hours unless `keep_history_forever` is true. |
+| **Saved audio** | `filesDir/audio/<time>.ogg\|wav` | Kept automatically for failed transcriptions and for all dictations when `always_save_audio` is enabled. Shared via `FileProvider` (`${applicationId}.files`). |
+| **Temporary decode cache** | `cacheDir/pcm*`, `cacheDir/shared*`, `cacheDir/update.apk` | Ephemeral decoded PCM for `ShareActivity` (deleted in `onDestroy`) and downloaded APK for `selfInstall`. |
+
+## 5. Security & Trust Boundaries
+
+1. **Client-to-Server Attestation (Play Integrity + HMAC):**
+   - Because the Android app is open source, anyone could forge `X-Device-Id` (SHA-256 of `"word-for-word:" + ANDROID_ID`).
+   - On `play` release builds, `Integrity.token()` requests a Google Play Integrity Standard token bound to `requestHash = deviceId`.
+   - `POST /v1/register` decodes it via Google Play Integrity API and requires `appRecognitionVerdict == "PLAY_RECOGNIZED"` for `com.isaacweber.wordforword` plus at least `MEETS_BASIC_INTEGRITY` (deliberately basic so GrapheneOS/rooted devices work).
+   - The server returns a stateless 64-hex HMAC-SHA256 `X-Device-Token` signed with `DEVICE_TOKEN_SECRET`.
+2. **Access Code Isolation:**
+   - Access links carry a 12-character code (`X-Access-Code`), which authenticates requests even on GitHub builds (no Play Integrity).
+   - PostHog `captureDeepLinks` is explicitly set to `false` in `Analytics.kt` so access-link URLs are never leaked to analytics.
+3. **Abuse Prevention on `POST /v1/transcriptions`:**
+   - **Strict payload allowlist (`forwardedBody`):** Only `model` (server-chosen), `input_audio.{data,format}`, optional `language`, and exact per-provider verbatim switches (`azure`, `elevenlabs`, `deepgram`, `assemblyai`) are forwarded to OpenRouter. Clients cannot inject provider routing, remote URLs, or paid add-on flags.
+   - **Packet-level duration inspection (`audioLength`):** Server parses raw Ogg Opus packets (RFC 7845 / RFC 6716 TOC bytes) and 16 kHz 16-bit mono WAV headers directly from strict base64, rejecting non-standard headers, chained Ogg streams, and IEC 61937 S/PDIF sync-word bursts (`0x72 0xF8 0x1F 0x4E`, 2+ occurrences in first 64 KB) that `ffmpeg` could decode as hidden compressed audio.
+   - **Atomic holds (`Store.reserve` / `Store.holdTake`):** Prevents concurrent burst attacks on the last second of any quota bucket.
+   - **Spending ceiling:** The server's `OPENROUTER_KEY` has a hard monthly dollar limit configured on OpenRouter; optional `OPENROUTER_PAID_KEY`, `MAX_RECORDING_SECONDS`, `DEVICE_LIMITER`, and `ADDRESS_LIMITER` hooks are implemented and ready to enable in `server/wrangler.jsonc`.
+4. **Device-Bound Settings & Privacy Boundaries:**
+   - `SettingsBackup.THIS_PHONE` prevents importing another device's `device_token`, `acc_disclosure_agreed`, `yiddish_training_consent`, or `yiddish_install`.
+   - `WhisperAccessibilityService.logNode()` logs only node metadata (`package`, `class`, `focused`, `editable`, `textLength`, `actions`)—never text-box contents or user words—because Android logcat persists in release builds.
+   - PostHog receives only anonymous event names, durations, byte sizes, model IDs, and error codes—never audio, transcripts, API keys, or deep link URLs.
+   - AccessibilityService does **not** listen to `TYPE_VIEW_TEXT_CHANGED` and never tracks or transmits user edits.
+
+## 6. External Service Integrations
+
+| Integration | Direction | Protocol / Auth | Code Location |
+| --- | --- | --- | --- |
+| **OpenRouter Speech API** | App (own key) or Worker → OpenRouter | HTTPS POST JSON, `Authorization: Bearer <key>` | `TranscriberClient.kt`, `server/src/index.ts` |
+| **Google Play Billing** | Play app ↔ Google Play Store | Play Billing Library 9.1.0 (`monthly`, `extra_hours_4`) | `app/src/play/.../Billing.kt` |
+| **Google Play Integrity** | Play app → Google Play; Worker → Google API | Standard Integrity API 1.6.0; OAuth2 JWT RS256 service account | `app/src/play/.../Integrity.kt`, `server/src/google.ts` |
+| **Google Android Publisher API v3** | Worker → Google API | OAuth2 JWT RS256 (`subscriptionsv2`, `products`, `voidedpurchases`) | `server/src/google.ts` |
+| **PostHog Analytics** | App → `https://us.i.posthog.com` | PostHog Android SDK 3.76.1 (public write-only project key) | `Analytics.kt`, `UploadTiming.kt` |
+| **Yiddish Model Worker (`yiddishtry`)** | App → `yiddishtry` → Worker RPC | HTTPS (`x-password` header + `X-Device-*` headers) + Cloudflare Service Binding `Yiddish` | `YiddishServer.kt`, `server/src/worker.ts` |
+| **GitHub Releases API** | `browser` / `selfInstall` app → GitHub | HTTPS GET `/repos/isaacweber613/word-for-word/releases/latest` | `Updater.kt`, `src/browser/UpdateAction.kt`, `src/selfInstall/UpdateAction.kt` |
