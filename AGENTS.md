@@ -12,6 +12,8 @@ Three flavors in `app/build.gradle.kts`, all Android 6+ (`minSdk = 23` for PostH
 
 Every change goes into all three flavors, and every GitHub release ships both APKs.
 
+Backups of the keys (Isaac, 2026-11-30): the upload key, `keystore.properties` and `~/.android/debug.keystore` are saved encrypted in the private repo `isaacweber613/secrets` (`C:/Users/Isaac/Documents/code/secrets`, `projects/word-for-word`). After changing any of them, run its `export.ps1 word-for-word`, then commit and push there. Never put them in this public repo, even encrypted.
+
 ## App size
 
 Measure every change that grows the APK or installed size. Up to +5%: proceed and report before/after sizes. Over +5%: share before/after sizes and wait for Isaac's OK before shipping.
