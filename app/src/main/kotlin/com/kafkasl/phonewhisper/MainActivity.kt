@@ -33,7 +33,15 @@ class MainActivity : AppCompatActivity() {
     private var update: Updater.Release? = null
     private lateinit var updateAction: UpdateAction
     private var updateChecking = false
-    private lateinit var setupHeader: TextView
+    private lateinit var statusRow: LinearLayout
+    private lateinit var permissionsRow: LinearLayout
+    private lateinit var permissionsRowSub: TextView
+    private lateinit var scroll: ScrollView
+    private lateinit var mainPage: LinearLayout
+    /** Back on a settings page returns to the main page; on the main page it leaves as usual. */
+    private val backToMain = object : androidx.activity.OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() = openPage(mainPage)
+    }
     private lateinit var audioRow: LinearLayout
     private lateinit var accRow: LinearLayout
     private lateinit var keepRunningRow: LinearLayout
@@ -61,7 +69,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var verbatimRow: LinearLayout
     private lateinit var languageRow: LinearLayout
     private lateinit var languageRowSub: TextView
-    private lateinit var historyRowSub: TextView
     private lateinit var promptRowSub: TextView
     private lateinit var promptRow: LinearLayout
     private lateinit var modelContainer: LinearLayout
@@ -103,9 +110,10 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Isaac (2026-12-01): the main page lists the settings pages, with no blue section headings;
+        // each page opens in place with a back arrow on top.
         val root = vertical(0, 0)
 
-        // Top large header (like "Connected devices")
         val header = TextView(this).apply {
             text = "Word for Word"
             textSize = 32f
@@ -113,8 +121,8 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(header)
 
-        // Status row: tapping it restarts the setup walkthrough
-        val statusRow = settingsRow("Status", "Checking...") {
+        // Shown only when something is missing (Isaac, 2026-12-01); tapping it restarts the setup walkthrough.
+        statusRow = settingsRow("Status", "Checking...") {
             setupSnoozed = false
             maybeRunSetup()
         }
@@ -128,10 +136,8 @@ class MainActivity : AppCompatActivity() {
         updateRow.visibility = View.GONE
         root.addView(updateRow)
 
-        // --- Setup Section ---
-        // Each setup row shows only until it's done, and the heading only while any shows.
-        setupHeader = sectionHeader("Setup")
-        root.addView(setupHeader)
+        // --- Permissions page ---
+        val permissionsPage = page("Permissions")
 
         audioRow = settingsRow("Audio permission", "Checking...") {
             if (!hasPerm(Manifest.permission.RECORD_AUDIO)) {
@@ -139,7 +145,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         audioRowSub = audioRow.findViewWithTag("subtitle")
-        root.addView(audioRow)
+        permissionsPage.addView(audioRow)
 
         accRow = settingsRow("Accessibility service", "Checking...") {
             setupSnoozed = false
@@ -147,34 +153,21 @@ class MainActivity : AppCompatActivity() {
             else openAccessibilitySettings()
         }
         accRowSub = accRow.findViewWithTag("subtitle")
-        root.addView(accRow)
+        permissionsPage.addView(accRow)
 
         keepRunningRow = settingsRow("Keep running", "") { showKeepRunning() }
         keepRunningRowSub = keepRunningRow.findViewWithTag("subtitle")
-        root.addView(keepRunningRow)
+        permissionsPage.addView(keepRunningRow)
 
-        // --- Engine Section ---
-        
-        val isCloud = !prefs().getBoolean("use_local", false)
-        
-        val cloudSwitch = MaterialSwitch(this).apply {
-            isChecked = isCloud
-            isClickable = false
-        }
-        val cloudRow = settingsRow("Use cloud transcription", "Requires OpenRouter API key", cloudSwitch) {
-            val newCloud = !cloudSwitch.isChecked
-            prefs().edit().putBoolean("use_local", !newCloud).apply()
-            cloudSwitch.isChecked = newCloud
-            refresh()
-        }
-        // Cloud-only fork: the cloud switch and local models stay out of the screen, and
-        // any old "local" choice from an earlier version is reset.
+        // --- Transcription settings page ---
+        val transcriptionPage = page("Transcription settings")
+
+        // Cloud-only fork: there is no local engine, and any old "local" choice from an earlier version is reset.
         prefs().edit().putBoolean("use_local", false).apply()
-        cloudRow.visibility = View.GONE
 
         cloudModelRow = settingsRow("Cloud model", "") { pickCloudModel() }
         cloudModelRowSub = cloudModelRow.findViewWithTag("subtitle")
-        root.addView(cloudModelRow)
+        transcriptionPage.addView(cloudModelRow)
 
         val verbatimSwitch = MaterialSwitch(this).apply {
             isChecked = prefs().getBoolean("verbatim", false)
@@ -187,11 +180,11 @@ class MainActivity : AppCompatActivity() {
             prefs().edit().putBoolean("verbatim", newVal).apply()
             verbatimSwitch.isChecked = newVal
         }
-        root.addView(verbatimRow)
+        transcriptionPage.addView(verbatimRow)
 
         languageRow = settingsRow("Language", "") { pickLanguage() }
         languageRowSub = languageRow.findViewWithTag("subtitle")
-        root.addView(languageRow)
+        transcriptionPage.addView(languageRow)
 
         // Isaac (2026-12-01), off by default: words are typed at each pause while you keep talking,
         // and silent pauses are never sent (PauseSplitter). Turning it on downloads the 1.2 MB
@@ -200,7 +193,7 @@ class MainActivity : AppCompatActivity() {
             isChecked = prefs().getBoolean(WhisperAccessibilityService.PREF_LIVE, false)
             isClickable = false
         }
-        val liveSubtitle = "Types your words each time you pause. Silent pauses aren't sent"
+        val liveSubtitle = "Types your words each time you pause"
         lateinit var liveRow: LinearLayout
         liveRow = settingsRow("Live transcription", liveSubtitle, liveSwitch) {
             val on = !liveSwitch.isChecked
@@ -226,19 +219,14 @@ class MainActivity : AppCompatActivity() {
                 }
             }.start()
         }
-        root.addView(liveRow)
+        transcriptionPage.addView(liveRow)
 
-        // --- History ---
-        root.addView(sectionHeader("History"))
-        val historyRow = settingsRow("Transcription history", "") {
-            startActivity(Intent(this, HistoryActivity::class.java))
-        }
-        historyRowSub = historyRow.findViewWithTag("subtitle")
-        root.addView(historyRow)
+        val keyRow = settingsRow("OpenRouter API Key", "Tap to set") { promptApiKey() }
+        keyRowSub = keyRow.findViewWithTag("subtitle")
+        transcriptionPage.addView(keyRow)
 
         // Local Models section
         modelContainer = vertical(0)
-        modelContainer.addView(sectionHeader("Local models"))
         for (m in MODEL_CATALOG) modelContainer.addView(buildModelRow(m))
         // Not added to the screen: this fork doesn't ship the on-phone speech engine.
 
@@ -255,9 +243,99 @@ class MainActivity : AppCompatActivity() {
         promptRowSub.maxLines = 2
         promptRowSub.ellipsize = android.text.TextUtils.TruncateAt.END
 
-        // --- Settings Section ---
-        root.addView(sectionHeader("Settings"))
-        
+        // --- Mic button page ---
+        val micPage = page("Mic button")
+
+        vibrateSwitch = MaterialSwitch(this).apply { isClickable = false }
+        micPage.addView(settingsRow("Vibrate", "A short buzz when recording starts and stops", vibrateSwitch) {
+            prefs().edit().putBoolean("vibrate", !prefs().getBoolean("vibrate", true)).apply()
+            refresh()
+        })
+
+        // Isaac (2026-11-16): turn off showing the button for the cursor alone, or bring it back in
+        // apps where it was dropped on the X. Renamed 2026-12-01 at his request.
+        cursorSwitch = MaterialSwitch(this).apply { isClickable = false }
+        micPage.addView(settingsRow("Show with the keyboard closed",
+            "When a text box has the cursor. Off: only while the keyboard is open. To turn it off in one app, drag the button to the X at the bottom",
+            cursorSwitch) {
+            val p = prefs()
+            p.edit().putBoolean(WhisperAccessibilityService.PREF_SHOW_WITH_CURSOR,
+                !p.getBoolean(WhisperAccessibilityService.PREF_SHOW_WITH_CURSOR, true)).apply()
+            refresh()
+        })
+        hiddenAppsRow = settingsRow("Only with the keyboard open in", "") { pickHiddenApps() }
+        hiddenAppsRowSub = hiddenAppsRow.findViewWithTag("subtitle")
+        micPage.addView(hiddenAppsRow)
+
+        // --- Privacy page ---
+        val privacyPage = page("Privacy")
+
+        analyticsSwitch = MaterialSwitch(this).apply { isClickable = false }
+        privacyPage.addView(settingsRow("Share usage data",
+            "Anonymous counts, like recordings made and errors. Never your audio, words or API key", analyticsSwitch) {
+            Analytics.setEnabled(this, !Analytics.enabled(this))
+            refresh()
+        })
+
+        // Google Play requires the privacy policy inside the app. Isaac (2026-11-11): Play build only.
+        if (BuildConfig.FLAVOR == "play") {
+            privacyPage.addView(settingsRow("Privacy policy", "How recordings, text and usage data are handled") {
+                startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(
+                    "https://nuchemweber.com/wordforword/privacy")))
+            })
+        }
+
+        // --- Export and import page ---
+        val backupPage = page("Export and import settings")
+        backupPage.addView(settingsRow("Export settings", "Save all settings, including your API key, to a file") {
+            exportLauncher.launch("word-for-word-settings.json")
+        })
+        backupPage.addView(settingsRow("Import settings", "Load settings from a file you exported") {
+            importLauncher.launch(arrayOf("*/*"))
+        })
+
+        // --- Keyboard shortcuts page (for phones with a physical keyboard) ---
+        val shortcutPage = page("Keyboard shortcuts")
+        shortcutSwitch = MaterialSwitch(this).apply {
+            isChecked = prefs().getBoolean("shortcut_enabled", false)
+            isClickable = false
+        }
+        val shortcutRow = settingsRow("Start and stop talking", "", shortcutSwitch) {
+            when {
+                shortcutSwitch.isChecked -> setShortcutEnabled(false)
+                Shortcut.keys(prefs()).isEmpty() -> captureShortcut(onSaved = { setShortcutEnabled(true) })
+                else -> setShortcutEnabled(true)
+            }
+        }
+        shortcutRowSub = shortcutRow.findViewWithTag("subtitle")
+        shortcutPage.addView(shortcutRow)
+        shortcutKeysRow = settingsRow("Shortcut keys", "") { captureShortcut(null) }
+        shortcutKeysRowSub = shortcutKeysRow.findViewWithTag("subtitle")
+        shortcutPage.addView(shortcutKeysRow)
+        // Shown only with Yiddish picked as the language: a second shortcut for Yiddish takes.
+        shortcutYiddishRow = settingsRow("Yiddish shortcut keys", "") { captureShortcut(null, "shortcut_yiddish_keys") }
+        shortcutYiddishRowSub = shortcutYiddishRow.findViewWithTag("subtitle")
+        shortcutPage.addView(shortcutYiddishRow)
+        shortcutHoldRow = settingsRow("How long to press", "") { pickHoldTime() }
+        shortcutHoldRowSub = shortcutHoldRow.findViewWithTag("subtitle")
+        shortcutPage.addView(shortcutHoldRow)
+        // Shown only for a one-key shortcut; two-key shortcuts never block their keys.
+        shortcutBlockSwitch = MaterialSwitch(this).apply { isClickable = false }
+        shortcutBlockRow = settingsRow("Turn off the key's normal job", "", shortcutBlockSwitch) {
+            prefs().edit().putBoolean("shortcut_block_key", !shortcutBlockSwitch.isChecked).apply()
+            WhisperAccessibilityService.instance?.applyShortcutSettings()
+            refresh()
+        }
+        shortcutBlockRowSub = shortcutBlockRow.findViewWithTag("subtitle")
+        shortcutPage.addView(shortcutBlockRow)
+
+        // --- The main page's list ---
+        root.addView(settingsRow("Transcription settings", "") { openPage(transcriptionPage) })
+        root.addView(settingsRow("Mic button", "") { openPage(micPage) })
+        root.addView(settingsRow("History", "") {
+            startActivity(Intent(this, HistoryActivity::class.java))
+        })
+
         // The paid plan, Play build only (Isaac, 2026-11-20): subscribe, then add hours or manage it.
         // Shows the hours left (Isaac, 2026-11-29: "It doesn't tell you how many hours you have").
         planRow = settingsRow("Subscribe", "") { onPlanTap() }
@@ -275,90 +353,15 @@ class MainActivity : AppCompatActivity() {
         givenRow.visibility = View.GONE
         root.addView(givenRow)
 
-        val keyRow = settingsRow("OpenRouter API Key", "Tap to set") { promptApiKey() }
-        keyRowSub = keyRow.findViewWithTag("subtitle")
-        root.addView(keyRow)
+        permissionsRow = settingsRow("Permissions", "") { openPage(permissionsPage) }
+        permissionsRowSub = permissionsRow.findViewWithTag("subtitle")
+        root.addView(permissionsRow)
+        root.addView(settingsRow("Keyboard shortcuts", "") { openPage(shortcutPage) })
+        root.addView(settingsRow("Privacy", "") { openPage(privacyPage) })
+        root.addView(settingsRow("Export and import settings", "") { openPage(backupPage) })
 
-        vibrateSwitch = MaterialSwitch(this).apply { isClickable = false }
-        root.addView(settingsRow("Vibrate", "A short buzz when recording starts and stops", vibrateSwitch) {
-            prefs().edit().putBoolean("vibrate", !prefs().getBoolean("vibrate", true)).apply()
-            refresh()
-        })
-
-        // Isaac (2026-11-16): turn off showing the button for the cursor alone, or bring it back in
-        // apps where it was dropped on the X.
-        cursorSwitch = MaterialSwitch(this).apply { isClickable = false }
-        root.addView(settingsRow("Show when a text box has the cursor",
-            "Off: only while the keyboard is open. To hide it in one app, drag it to the X at the bottom", cursorSwitch) {
-            val p = prefs()
-            p.edit().putBoolean(WhisperAccessibilityService.PREF_SHOW_WITH_CURSOR,
-                !p.getBoolean(WhisperAccessibilityService.PREF_SHOW_WITH_CURSOR, true)).apply()
-            refresh()
-        })
-        hiddenAppsRow = settingsRow("Hidden in these apps", "") { pickHiddenApps() }
-        hiddenAppsRowSub = hiddenAppsRow.findViewWithTag("subtitle")
-        root.addView(hiddenAppsRow)
-
-        analyticsSwitch = MaterialSwitch(this).apply { isClickable = false }
-        root.addView(settingsRow("Share usage data",
-            "Anonymous counts, like recordings made and errors. Never your audio, words or API key", analyticsSwitch) {
-            Analytics.setEnabled(this, !Analytics.enabled(this))
-            refresh()
-        })
-
-        // Google Play requires the privacy policy inside the app. Isaac (2026-11-11): Play build only.
-        if (BuildConfig.FLAVOR == "play") {
-            root.addView(settingsRow("Privacy policy", "How recordings, text and usage data are handled") {
-                startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(
-                    "https://nuchemweber.com/wordforword/privacy")))
-            })
-        }
-
-        root.addView(settingsRow("Export settings", "Save all settings, including your API key, to a file") {
-            exportLauncher.launch("word-for-word-settings.json")
-        })
-        root.addView(settingsRow("Import settings", "Load settings from a file you exported") {
-            importLauncher.launch(arrayOf("*/*"))
-        })
-
-        // --- Keyboard shortcut, last on the page so touch-screen users never need it ---
-        val shortcutSection = vertical(0)
-        root.addView(shortcutSection)
-        shortcutSection.addView(sectionHeader("Keyboard shortcut (for phones with a physical keyboard)"))
-        shortcutSwitch = MaterialSwitch(this).apply {
-            isChecked = prefs().getBoolean("shortcut_enabled", false)
-            isClickable = false
-        }
-        val shortcutRow = settingsRow("Start and stop talking", "", shortcutSwitch) {
-            when {
-                shortcutSwitch.isChecked -> setShortcutEnabled(false)
-                Shortcut.keys(prefs()).isEmpty() -> captureShortcut(onSaved = { setShortcutEnabled(true) })
-                else -> setShortcutEnabled(true)
-            }
-        }
-        shortcutRowSub = shortcutRow.findViewWithTag("subtitle")
-        shortcutSection.addView(shortcutRow)
-        shortcutKeysRow = settingsRow("Shortcut keys", "") { captureShortcut(null) }
-        shortcutKeysRowSub = shortcutKeysRow.findViewWithTag("subtitle")
-        shortcutSection.addView(shortcutKeysRow)
-        // Shown only with Yiddish picked as the language: a second shortcut for Yiddish takes.
-        shortcutYiddishRow = settingsRow("Yiddish shortcut keys", "") { captureShortcut(null, "shortcut_yiddish_keys") }
-        shortcutYiddishRowSub = shortcutYiddishRow.findViewWithTag("subtitle")
-        shortcutSection.addView(shortcutYiddishRow)
-        shortcutHoldRow = settingsRow("How long to press", "") { pickHoldTime() }
-        shortcutHoldRowSub = shortcutHoldRow.findViewWithTag("subtitle")
-        shortcutSection.addView(shortcutHoldRow)
-        // Shown only for a one-key shortcut; two-key shortcuts never block their keys.
-        shortcutBlockSwitch = MaterialSwitch(this).apply { isClickable = false }
-        shortcutBlockRow = settingsRow("Turn off the key's normal job", "", shortcutBlockSwitch) {
-            prefs().edit().putBoolean("shortcut_block_key", !shortcutBlockSwitch.isChecked).apply()
-            WhisperAccessibilityService.instance?.applyShortcutSettings()
-            refresh()
-        }
-        shortcutBlockRowSub = shortcutBlockRow.findViewWithTag("subtitle")
-        shortcutSection.addView(shortcutBlockRow)
-
-        setContentView(ScrollView(this).apply {
+        mainPage = root
+        scroll = ScrollView(this).apply {
             setBackgroundColor(attrColor(android.R.attr.colorBackground))
             addView(root)
             // Android 15+ draws apps under the status and navigation bars; pad so nothing hides behind them.
@@ -370,7 +373,9 @@ class MainActivity : AppCompatActivity() {
                 v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
                 insets
             }
-        })
+        }
+        setContentView(scroll)
+        onBackPressedDispatcher.addCallback(this, backToMain)
 
         // The setup walkthrough (maybeRunSetup) asks for the microphone, so no request here.
         refresh()
@@ -889,18 +894,15 @@ class MainActivity : AppCompatActivity() {
         val keepSteps = BackgroundSettings.steps(BackgroundSettings.vendor(), packageName)
         val keepDone = keepSteps.all { it.status(this) == BackgroundSettings.Status.DONE }
         keepRunningRowSub.text = if (keepDone) "Done" else "Battery settings so Android doesn't turn off the mic button"
-        audioRow.visibility = if (audio) View.GONE else View.VISIBLE
-        accRow.visibility = if (acc) View.GONE else View.VISIBLE
-        keepRunningRow.visibility = if (keepDone) View.GONE else View.VISIBLE
-        setupHeader.visibility = if (audio && acc && keepDone) View.GONE else View.VISIBLE
+        // The main page names only what still needs doing.
+        permissionsRowSub.text = listOfNotNull(
+            "Audio permission".takeIf { !audio }, "Accessibility service".takeIf { !acc }, "Keep running".takeIf { !keepDone }
+        ).let { if (it.isEmpty()) "" else "Not done: " + it.joinToString(", ") }
 
         modelContainer.visibility = if (useLocal) View.VISIBLE else View.GONE
         // With free minutes, Word for Word picks the model, so there's nothing to choose.
         cloudModelRow.visibility = if (useLocal || FreeMinutes.inUse(this)) View.GONE else View.VISIBLE
         verbatimRow.visibility = if (useLocal) View.GONE else View.VISIBLE
-        val historyCount = HistoryStore.all(this).size
-        val keepForever = prefs().getBoolean("keep_history_forever", false)
-        historyRowSub.text = "$historyCount saved · " + (if (keepForever) "kept forever" else "kept 24 hours") + ". Tap to view and copy"
         val cloudModel = currentModel()
         cloudModelRowSub.text = TranscriberClient.summaryFor(cloudModel)
         // Only models that accept a language show the row.
@@ -964,12 +966,8 @@ class MainActivity : AppCompatActivity() {
         val ready = audio && acc && (localReady || cloudReady) && postReady
 
         val shortcutOn = Shortcut.enabled(prefs())
-        statusSubtitle.text = when {
-            !ready -> "Setup required. Tap here to continue"
-            shortcutOn -> "Ready. Press ${Shortcut.describe(Shortcut.keys(prefs()))} in any app to dictate"
-            else -> "Ready. Tap the floating dot in any app to dictate"
-        }
-        statusSubtitle.setTextColor(if (ready) attrColor(com.google.android.material.R.attr.colorPrimary) else attrColor(android.R.attr.textColorSecondary))
+        statusSubtitle.text = "Setup required. Tap here to continue"
+        statusRow.visibility = if (ready) View.GONE else View.VISIBLE
         
         vibrateSwitch.isChecked = prefs().getBoolean("vibrate", true)
         analyticsSwitch.isChecked = Analytics.enabled(this)
@@ -978,7 +976,7 @@ class MainActivity : AppCompatActivity() {
         cursorSwitch.isChecked = cursorOn
         // With the keyboard shortcut on, the button shows only while you talk, so neither applies.
         hiddenAppsRow.visibility = if (cursorOn && !shortcutOn && hiddenApps.isNotEmpty()) View.VISIBLE else View.GONE
-        hiddenAppsRowSub.text = hiddenApps.map { appLabel(it) }.sorted().joinToString(", ") + ". Tap to bring it back"
+        hiddenAppsRowSub.text = hiddenApps.map { appLabel(it) }.sorted().joinToString(", ") + ". Tap to change"
 
         shortcutSwitch.isChecked = shortcutOn
         shortcutRowSub.text = if (shortcutOn) "On. The mic button shows only while you talk" else "Off"
@@ -1012,7 +1010,7 @@ class MainActivity : AppCompatActivity() {
         if (apps.isEmpty()) return
         val keep = BooleanArray(apps.size) { true }
         android.app.AlertDialog.Builder(this)
-            .setTitle("Hidden while the keyboard is closed")
+            .setTitle("Only with the keyboard open in")
             .setMultiChoiceItems(apps.map { appLabel(it) }.toTypedArray(), keep) { _, i, checked -> keep[i] = checked }
             .setPositiveButton("Save") { _, _ ->
                 prefs().edit().putStringSet(key, apps.filterIndexed { i, _ -> keep[i] }.toSet()).apply()
@@ -1404,6 +1402,15 @@ class MainActivity : AppCompatActivity() {
             textSize = 14f
             setTextColor(attrColor(android.R.attr.textColorSecondary))
             setPadding(0, dp(2), 0, 0)
+            // Rows with nothing to say show only their name.
+            visibility = if (subtitle.isEmpty()) View.GONE else View.VISIBLE
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(e: android.text.Editable?) {
+                    visibility = if (e.isNullOrEmpty()) View.GONE else View.VISIBLE
+                }
+            })
         })
 
         row.addView(textContainer)
@@ -1412,12 +1419,16 @@ class MainActivity : AppCompatActivity() {
         return row
     }
 
-    private fun sectionHeader(title: String) = TextView(this).apply {
-        text = title
-        textSize = 14f
-        setTypeface(typeface, Typeface.BOLD)
-        setTextColor(attrColor(com.google.android.material.R.attr.colorPrimary)) // Neutral Android-like blue
-        setPadding(dp(24), dp(24), dp(24), dp(8))
+    /** A settings page: a back arrow and its name on top, then its rows. */
+    private fun page(title: String) = vertical(0, 0).apply {
+        addView(BackBar.make(this@MainActivity, title) { openPage(mainPage) })
+    }
+
+    private fun openPage(page: LinearLayout) {
+        scroll.removeAllViews()
+        scroll.addView(page)
+        scroll.scrollTo(0, 0)
+        backToMain.isEnabled = page !== mainPage
     }
 
     private fun vertical(padH: Int, padV: Int = padH) = LinearLayout(this).apply {

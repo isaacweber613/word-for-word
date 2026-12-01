@@ -6,7 +6,7 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.INTERNET" />
 
-    <!-- App names for "Hidden in these apps" in Settings (Android 11+ hides other apps' names otherwise). -->
+    <!-- App names for "Only with the keyboard open in" (Mic button page) (Android 11+ hides other apps' names otherwise). -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />

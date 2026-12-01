@@ -76,8 +76,13 @@ Implemented in `src/play/.../Billing.kt` (no-op stand-in in `src/github/`).
 
 ## Live transcription and the cancel X
 
-- **Live transcription** (Settings, `type_while_talking`, off by default; Isaac, 2026-12-01, who named it): OpenRouter has no streaming speech-to-text, so `PauseSplitter` cuts cloud takes at 500 ms pauses and each piece is sent and typed in order while the person keeps talking. Silence is never sent: 400 ms is kept around speech and the rest of each pause is dropped; pieces without 250 ms of speech are not sent. It uses `SileroVad.kt`, Silero VAD v6 written in plain Kotlin (no ONNX Runtime, matches onnxruntime to 1e-6), whose 1.2 MB weights download from `models/silero-vad-v6.bin` on `main` only when the setting is turned on. Yiddish takes to the PC are not split. Loudness alone was tried and rejected (dropped about 10% of long pauses on 231 real app takes).
+- **Live transcription** (Transcription settings page, `type_while_talking`, off by default; Isaac, 2026-12-01, who named it): OpenRouter has no streaming speech-to-text, so `PauseSplitter` cuts cloud takes at 500 ms pauses and each piece is sent and typed in order while the person keeps talking. Silence is never sent: 400 ms is kept around speech and the rest of each pause is dropped; pieces without 250 ms of speech are not sent. It uses `SileroVad.kt`, Silero VAD v6 written in plain Kotlin (no ONNX Runtime, matches onnxruntime to 1e-6), whose 1.2 MB weights download from `models/silero-vad-v6.bin` on `main` only when the setting is turned on. Yiddish takes to the PC are not split. Loudness alone was tried and rejected (dropped about 10% of long pauses on 231 real app takes).
 - **Cancel X:** while recording (not with Live transcription, since typed pieces can't be taken back; Isaac, 2026-12-01), a light red X the mic's size sits one mic-width plus 64 dp below the mic (above it near the screen bottom). Tapping it stops and discards the take.
+
+## Settings screen
+
+- Isaac (2026-12-01) asked for pages, not one long list with blue section headings. The main page shows Status only when setup is missing, then Update, Transcription settings, Mic button, History, Subscribe, given hours, Permissions, Keyboard shortcuts, Privacy, and Export and import settings. Each page opens in place in `MainActivity` (`page()`, `openPage()`), with a back arrow on top (`BackBar`, also on History); Android's back gesture returns to the main page.
+- Transcription settings: Cloud model, Verbatim mode, Language, Live transcription, OpenRouter API key. Mic button: Vibrate, "Show with the keyboard closed" (`show_with_cursor`), and "Only with the keyboard open in" (apps where the button was dropped on the X). Permissions: microphone, accessibility, Keep running, always listed; the main page row names only what's not done.
 
 ## Dictation and History
 

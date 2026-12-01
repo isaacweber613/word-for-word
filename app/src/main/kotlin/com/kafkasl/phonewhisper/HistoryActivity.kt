@@ -60,11 +60,7 @@ class HistoryActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        root.addView(TextView(this).apply {
-            text = "History"
-            textSize = 32f
-            setPadding(dp(24), dp(64), dp(24), dp(8))
-        })
+        root.addView(BackBar.make(this, "History") { finish() })
         root.addView(TextView(this).apply {
             text = "Tap a transcription to copy it. Long-press to delete it."
             textSize = 14f
