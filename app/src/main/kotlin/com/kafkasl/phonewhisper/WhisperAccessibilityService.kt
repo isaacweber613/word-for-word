@@ -119,6 +119,8 @@ class WhisperAccessibilityService : AccessibilityService() {
     private var liveTake = 0
     private var piecesSent = 0
     private var piecesTyped = 0
+    /** The last piece typed in this take, so the next one can carry on its sentence. */
+    private var lastPiece: String? = null
     /** Answers that came back before an earlier piece's, by piece number. Main thread only. */
     private val pieceAnswers = HashMap<Int, Pair<ByteArray, CloudTranscription.Outcome>>()
     /** The take was stopped and its last piece sent; the button waits for the remaining answers. */
@@ -974,7 +976,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         val split = vad?.let { v -> PauseSplitter { v.probability(it) } }
         splitter = split
         val take = ++liveTake
-        piecesSent = 0; piecesTyped = 0; pieceAnswers.clear(); liveStopped = false
+        piecesSent = 0; piecesTyped = 0; pieceAnswers.clear(); liveStopped = false; lastPiece = null
         // Cloud takes compress while recording and open the upload connection now, so the text
         // comes back sooner after the stop. Yiddish takes go to the PC as WAV.
         val opus = if (yiddish || split != null) null else OggOpus.Stream.start()
@@ -1094,8 +1096,9 @@ class WhisperAccessibilityService : AccessibilityService() {
     }
 
     private fun typePiece(pcm: ByteArray, o: CloudTranscription.Outcome) {
-        val text = o.text
+        val text = o.text?.let { PauseSplitter.carryOn(lastPiece, it) }
         if (text != null) {
+            lastPiece = text
             o.notice?.let { showFeedback(it, 4000) }
             historyWriter.execute {
                 try {

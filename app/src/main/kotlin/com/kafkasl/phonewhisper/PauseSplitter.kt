@@ -38,6 +38,24 @@ class PauseSplitter(private val speech: (FloatArray) -> Float) {
         private val PAUSE_FRAMES = frames(PAUSE_MS)
         private val PAD_FRAMES = frames(PAD_MS)
         private val MIN_SPEECH_FRAMES = frames(MIN_SPEECH_MS)
+
+        /**
+         * Each piece is transcribed alone, so the model starts it with a capital even mid-sentence
+         * (Isaac, 2026-12-01: "because Till it captures"). When [previous] didn't end a sentence,
+         * [next] starts lowercase, except "I" and all-capital words like "OK". A name said right
+         * after a pause comes out lowercase too; Isaac chose this over the stray capitals. Sending
+         * the earlier words as context was not an option: MAI-Transcribe, the default model, ignores it.
+         */
+        fun carryOn(previous: String?, next: String): String {
+            val before = previous?.trimEnd()?.trimEnd('"', '\'', ')', '”', '’') ?: return next
+            if (before.isEmpty() || before.last() in ".?!…") return next
+            val start = next.indexOfFirst { !it.isWhitespace() }
+            if (start < 0 || !next[start].isUpperCase()) return next
+            val word = next.substring(start).takeWhile { it.isLetter() || it == '\'' || it == '’' }
+            if (word == "I" || word.startsWith("I'") || word.startsWith("I’")) return next
+            if (word.length > 1 && word.all { !it.isLetter() || it.isUpperCase() }) return next
+            return next.substring(0, start) + next[start].lowercaseChar() + next.substring(start + 1)
+        }
     }
 
     private val partial = ByteArray(FRAME_BYTES)

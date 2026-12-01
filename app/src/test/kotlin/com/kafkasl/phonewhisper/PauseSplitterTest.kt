@@ -75,4 +75,17 @@ class PauseSplitterTest {
         val (_, last) = run(quiet + ms(1000)) { it >= quiet }
         assertEquals(quiet - ms(PauseSplitter.PAD_MS) - 1, last!!.first() - 0)
     }
+
+    @Test
+    fun pieceCarriesOnAnUnfinishedSentence() {
+        // Isaac's take: "...I think it's fine because" then, after a pause, "Till it captures..."
+        assertEquals("till it captures", PauseSplitter.carryOn("I think it's fine because", "Till it captures"))
+        assertEquals("Then I left.", PauseSplitter.carryOn("I went home.", "Then I left."))
+        assertEquals("What now?", PauseSplitter.carryOn("Really?\"", "What now?"))
+        assertEquals("I'm here", PauseSplitter.carryOn("and then", "I'm here"))
+        assertEquals("I think so", PauseSplitter.carryOn("and then", "I think so"))
+        assertEquals("OK fine", PauseSplitter.carryOn("and then", "OK fine"))
+        assertEquals("First piece", PauseSplitter.carryOn(null, "First piece"))
+        assertEquals(" so", PauseSplitter.carryOn("yes", " So"))
+    }
 }
