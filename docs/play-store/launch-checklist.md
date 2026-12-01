@@ -34,7 +34,7 @@ Agreed scope, November 10, 2026: prepare launch assets and forms, publish the pr
 
 - [~] Create internal testing release for initial validation, then the required closed test if the account is subject to Google's new personal-account rule.
   - 2026-11-17: internal test live. 0.9.0 (versionCode 37) built from 49676f2 in a clean worktree (other tasks had uncommitted app edits), signed with the upload key (SHA-256 F6:13:90:...:08:99); Play App Signing holds the app key.
-    Testers: email list "Internal testers" (ynbsd6242@gmail.com). Join link: https://play.google.com/apps/internaltest/4701430978639891994
+    Testers: email list "Internal testers" (developer account). Join link stored in Play Console.
     Play's automatic protection (installer check) was turned off: it needs minSdk 24 and the app supports Android 6 (minSdk 23).
 - [ ] Confirm the rule in the actual account. The previously identified rule is at least 12 opted-in testers continuously for 14 days; installation alone is not the stated criterion, and elapsed time alone does not guarantee production access.
 - [ ] Exercise microphone permission, Accessibility accept/decline, text insertion, shortcut, free-minute usage/exhaustion, own-key cloud route, Yiddish route/correction consent, offline fallback, and local history deletion.
@@ -44,8 +44,8 @@ Agreed scope, November 10, 2026: prepare launch assets and forms, publish the pr
 The existing GitHub APK release workflow remains separate from uploading the Play flavor. A store listing preparation change does not require a new APK release. Any subsequent app source change follows the repository's rule to release both GitHub APK flavors together.
 
 ## 2026-11-17 evening: sent for review
-- Internal testing: 41 (0.9.4) live to the "Internal testers" list (ynbsd6242@gmail.com, moshemoloch@gmail.com).
-- Accessibility declaration saved: App functionality, no personal data collected through it, video https://youtu.be/8SB5J919WO0 (unlisted, 53 s, Play build 0.9.4, narrated).
+- Internal testing: 41 (0.9.4) live to the "Internal testers" list (emails redacted from public repo).
+- Accessibility declaration saved: App functionality, no personal data collected through it, unlisted demo video (53 s, Play build 0.9.4, narrated; URL kept in Play Console).
 - Closed testing - Alpha: 41 (0.9.4), 142 countries plus Rest of World (EEA, UK, Russia, Belarus, Indonesia, Vietnam removed), testers = "Internal testers" list. A public Google Group "wordforwordtesters" is not created yet (Google Groups wanted a CAPTCHA a person must tick).
 - All 14 changes submitted for review with Isaac's OK ("Yeah send it"). Managed publishing is off, so the closed test goes live when Google approves.
 

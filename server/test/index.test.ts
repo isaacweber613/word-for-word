@@ -856,5 +856,46 @@ describe("transcription server", () => {
         strict, memoryStore().store, now, ok)).status).toBe(200);
       expect((await handle(transcribe(5), { ...strict, REQUIRE_INTEGRITY: "false" }, memoryStore().store, now, ok)).status).toBe(200);
     });
+
+    it("refuses POST /v1/purchases on an unverified phone even when it has a grant", async () => {
+      const sa = await serviceAccount();
+      const m = memoryStore({ free: 0, grant: { code: "XXXXXXXXXXXX", who: "Phone", seconds: 1800, device } });
+      let googleCalled = false;
+      const fetcher: typeof fetch = async () => { googleCalled = true; return new Response("{}", { status: 200 }); };
+      const req = new Request("https://example.com/v1/purchases", {
+        method: "POST",
+        headers: { "X-Device-Id": device, "Content-Type": "application/json" },
+        body: JSON.stringify({ product_id: "monthly", purchase_token: "tok-1" }),
+      });
+      const res = await handle(req, { ...strict, GOOGLE_SERVICE_ACCOUNT: sa }, m.store, now, fetcher);
+      expect(res.status).toBe(426);
+      expect(googleCalled).toBe(false);
+      expect(m.s.sub).toBeNull();
+    });
+
+    it("treats Google HTTP 429 as transient (503 on purchase, never GONE on renewal)", async () => {
+      const sa = await serviceAccount();
+      const token = await deviceToken(secret, device);
+      const google429: typeof fetch = async (input) => {
+        const u = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (u.includes("oauth2.googleapis.com")) return Response.json({ access_token: "t", expires_in: 3600 });
+        return new Response("rate limited", { status: 429 });
+      };
+      // Purchase check returns 503 (retryable), not 402 not_paid
+      const pReq = new Request("https://example.com/v1/purchases", {
+        method: "POST",
+        headers: { "X-Device-Id": device, "X-Device-Token": token, "Content-Type": "application/json" },
+        body: JSON.stringify({ product_id: "monthly", purchase_token: "tok-429" }),
+      });
+      const pRes = await handle(pReq, { ...strict, GOOGLE_SERVICE_ACCOUNT: sa }, memoryStore().store, now, google429);
+      expect(pRes.status).toBe(503);
+      // Lapsed subscription hit by 429 on renewal is NOT marked GONE
+      const m = memoryStore({
+        sub: { token: "sub-429", product: "monthly", expiry: now.getTime() - 1000, state: "ACTIVE", checked: 0, period: now.getTime() - 1000, used: 0 },
+      });
+      const uReq = new Request("https://example.com/v1/usage", { headers: { "X-Device-Id": device, "X-Device-Token": token } });
+      expect((await handle(uReq, { ...strict, GOOGLE_SERVICE_ACCOUNT: sa }, m.store, now, google429)).status).toBe(200);
+      expect(m.s.sub!.state).not.toBe("GONE");
+    });
   });
 });

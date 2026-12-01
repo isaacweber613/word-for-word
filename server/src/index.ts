@@ -594,8 +594,9 @@ export async function handle(request: Request, env: Env, store: Store, now = new
     ? await store.account(device, month, code, staleBefore(now)) : null;
   // Without a device token, given hours (a code's or the phone's own) still work, but only they do.
   let grantOnly = false;
+  let refused: Response | null = null;
   if (device && account) {
-    const refused = await unverified(request, env, device);
+    refused = await unverified(request, env, device);
     if (refused && !account.grant) return refused;
     grantOnly = !!refused;
     // A lapsed subscription may have renewed since, and a paid one or a top-up may have been refunded.
@@ -623,6 +624,8 @@ export async function handle(request: Request, env: Env, store: Store, now = new
 
   if (url.pathname === "/v1/purchases" && request.method === "POST") {
     if (!device) return error(400, "Missing device ID.");
+    // Never accept or acknowledge a Play purchase on an unverified phone that cannot use it (grantOnly skips sub/credit).
+    if (grantOnly && refused) return refused;
     if (!env.GOOGLE_SERVICE_ACCOUNT) return error(503, "Purchases can't be checked right now.");
     const { product_id: product, purchase_token: token } = await request.json().catch(() => ({})) as
       { product_id?: unknown; purchase_token?: unknown };

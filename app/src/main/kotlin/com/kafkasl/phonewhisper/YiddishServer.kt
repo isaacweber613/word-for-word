@@ -81,8 +81,8 @@ object YiddishServer {
      */
     const val WARM_EVERY_MS = 10_000L
 
-    fun warm() {
-        val request = Request.Builder()
+    fun warm(context: Context) {
+        val request = FreeMinutes.identify(Request.Builder(), context)
             .url("$BASE/api/warm")
             .header("x-client", "app")
             .post(ByteArray(0).toRequestBody(null))

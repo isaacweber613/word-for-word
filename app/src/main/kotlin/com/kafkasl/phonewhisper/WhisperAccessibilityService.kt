@@ -832,7 +832,7 @@ class WhisperAccessibilityService : AccessibilityService() {
     private val warmYiddish = object : Runnable {
         override fun run() {
             if (state != State.RECORDING || !yiddishTake) return
-            YiddishServer.warm()
+            YiddishServer.warm(this@WhisperAccessibilityService)
             handler.postDelayed(this, YiddishServer.WARM_EVERY_MS)
         }
     }

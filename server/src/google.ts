@@ -125,7 +125,9 @@ async function refused(res: Response, serviceAccount: string): Promise<null> {
   let who = "";
   try { who = (JSON.parse(serviceAccount) as ServiceAccount).client_email; } catch { /* unreadable key */ }
   console.error("Google Play purchase check", res.status, who, text);
-  if (res.status === 401 || res.status === 403 || res.status >= 500) throw new Error("Google answered " + res.status);
+  if (res.status === 401 || res.status === 403 || res.status === 408 || res.status === 429 || res.status >= 500) {
+    throw new Error("Google answered " + res.status);
+  }
   return null;
 }
 

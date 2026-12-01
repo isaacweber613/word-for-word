@@ -49,11 +49,15 @@ object FreeMinutes {
     }
 
     /**
-     * True once this phone's check failed (Google Play gave no token, or the server refused it), until the
-     * app restarts: it asks again only at the next start (Isaac, 2026-11-24; one phone asked 254 times).
+     * True once this phone failed a permanent Play Integrity check (Play missing/uncertified, or server 403),
+     * until the app restarts: it asks again only at the next start (Isaac, 2026-11-24; one phone asked 254 times).
+     * Transient Google Play/network errors (-3, -12, -18, -100, timeout) do NOT set this, so opening the app
+     * offline never permanently locks the phone out.
      */
     @Volatile private var refused = false
+    @Volatile private var reportedFailure = false
     private val registering = Any()
+    private val TRANSIENT_INTEGRITY_ERRORS = setOf("-3", "-12", "-18", "-100", "timeout")
 
     /**
      * Registers in the background when this phone has no device token yet (at app start and when
@@ -75,7 +79,7 @@ object FreeMinutes {
         if (!again) deviceToken(context)?.let { return it }
         synchronized(registering) {
             if (!again) deviceToken(context)?.let { return it }
-            if (refused) return null
+            if (refused && !again) return null
             val id = deviceId(context)
             android.util.Log.i("PhoneWhisper", "No device token yet: asking Google Play to vouch for this phone")
             val integrity = Integrity.token(context, id)
@@ -83,15 +87,19 @@ object FreeMinutes {
             val body = JSONObject().put("model", android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL)
                 .put("android", android.os.Build.VERSION.RELEASE).put("app_version", BuildConfig.VERSION_NAME)
             if (integrity == null) {
-                refused = true
                 val why = Integrity.lastError ?: "unknown"
+                val transient = why in TRANSIENT_INTEGRITY_ERRORS || why.startsWith("error:")
+                if (!transient) refused = true
                 Analytics.track("device_check", mapOf("result" to "no_play_token", "google_error" to why))
                 body.put("integrity_error", why.toIntOrNull() ?: why)
             } else body.put("integrity_token", integrity)
             val request = Request.Builder().url(BuildConfig.SERVICE_URL + "/v1/register").header("X-Device-Id", id)
                 .post(body.toString().toRequestBody("application/json".toMediaType())).build()
             if (integrity == null) {
-                try { http.newCall(request).execute().close() } catch (e: IOException) { }
+                if (!reportedFailure) {
+                    reportedFailure = true
+                    try { http.newCall(request).execute().close() } catch (e: IOException) { }
+                }
                 return null
             }
             return try {
@@ -100,6 +108,7 @@ object FreeMinutes {
                     val token = try { JSONObject(body).optString("device_token") } catch (e: Exception) { "" }
                     when {
                         r.isSuccessful && token.isNotEmpty() -> {
+                            refused = false
                             prefs(context).edit().putString("device_token", token).apply()
                             Analytics.track("device_check", mapOf("result" to "ok"))
                             token
@@ -137,28 +146,35 @@ object FreeMinutes {
      */
     fun usageNow(context: Context): Usage? {
         register(context)
-        val request = identify(Request.Builder().url(BuildConfig.SERVICE_URL + "/v1/usage"), context).get().build()
-        return try {
-            http.newCall(request).execute().use { response ->
-                val body = response.body?.string()
-                // The code was removed on the access page: stop sending it.
-                try { if (response.isSuccessful && JSONObject(body ?: "").let { it.has("access") && it.isNull("access") }) Access.clear(context) }
-                catch (e: Exception) { }
-                val usage = try {
-                    if (!response.isSuccessful || body == null) null
-                    else JSONObject(body).let {
-                        Usage(it.getDouble("used_seconds"), it.getDouble("free_seconds"),
-                            it.optBoolean("subscribed"), it.optBoolean("out"),
-                            it.optJSONObject("access")?.let { g -> Given(g.optString("who"),
-                                if (g.isNull("seconds")) null else g.getDouble("seconds"), g.optDouble("used_seconds", 0.0)) },
-                            it.optJSONObject("plan")?.let { p -> Plan(p.getDouble("seconds"),
-                                p.optDouble("used_seconds", 0.0), p.optDouble("extra_seconds", 0.0)) })
+        fun ask(retried: Boolean): Usage? {
+            val request = identify(Request.Builder().url(BuildConfig.SERVICE_URL + "/v1/usage"), context).get().build()
+            return try {
+                http.newCall(request).execute().use { response ->
+                    val body = response.body?.string()
+                    if (response.code == 403 && !retried) {
+                        val errCode = try { JSONObject(body ?: "").optJSONObject("error")?.optString("code") } catch (_: Exception) { null }
+                        if (errCode == "device_unverified" && register(context, again = true) != null) return ask(true)
                     }
-                } catch (e: Exception) { null }
-                usage?.let { remember(context, it.subscribed, it.out) }
-                usage
-            }
-        } catch (e: IOException) { null }
+                    // The code was removed on the access page: stop sending it.
+                    try { if (response.isSuccessful && JSONObject(body ?: "").let { it.has("access") && it.isNull("access") }) Access.clear(context) }
+                    catch (e: Exception) { }
+                    val usage = try {
+                        if (!response.isSuccessful || body == null) null
+                        else JSONObject(body).let {
+                            Usage(it.getDouble("used_seconds"), it.getDouble("free_seconds"),
+                                it.optBoolean("subscribed"), it.optBoolean("out"),
+                                it.optJSONObject("access")?.let { g -> Given(g.optString("who"),
+                                    if (g.isNull("seconds")) null else g.getDouble("seconds"), g.optDouble("used_seconds", 0.0)) },
+                                it.optJSONObject("plan")?.let { p -> Plan(p.getDouble("seconds"),
+                                    p.optDouble("used_seconds", 0.0), p.optDouble("extra_seconds", 0.0)) })
+                        }
+                    } catch (e: Exception) { null }
+                    usage?.let { remember(context, it.subscribed, it.out) }
+                    usage
+                }
+            } catch (e: IOException) { null }
+        }
+        return ask(false)
     }
 
     // --- The paid plan (Isaac, 2026-11-20): $3 a month for 10 hours, $1 for 4 more hours ---

@@ -84,8 +84,12 @@ object Billing {
                 details.subscriptionOfferDetails?.firstOrNull()?.let { item.setOfferToken(it.offerToken) }
                 pending = done
                 activity.runOnUiThread {
-                    c.launchBillingFlow(activity, BillingFlowParams.newBuilder()
+                    val launch = c.launchBillingFlow(activity, BillingFlowParams.newBuilder()
                         .setProductDetailsParamsList(listOf(item.build())).build())
+                    if (launch.responseCode != BillingClient.BillingResponseCode.OK) {
+                        val cb = pending.also { pending = null }
+                        cb?.invoke("Google Play couldn't open the purchase screen (${launch.debugMessage.ifBlank { "error ${launch.responseCode}" }}).")
+                    }
                 }
             }
         }
@@ -105,7 +109,11 @@ object Billing {
                 }
             }
             BillingClient.BillingResponseCode.USER_CANCELED -> done?.invoke(CANCELED)
-            BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED -> appContext?.let { sync(it) { done?.invoke(null) } }
+            BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED -> appContext?.let {
+                sync(it) { left ->
+                    done?.invoke(if (left) null else "Couldn't confirm your existing purchase yet. Try reopening the app.")
+                }
+            }
             else -> done?.invoke("Google Play couldn't finish the purchase (${result.debugMessage.ifBlank { "error ${result.responseCode}" }}).")
         }
     }
@@ -141,15 +149,25 @@ object Billing {
         FreeMinutes.register(context)
         for (product in purchase.products) {
             val body = JSONObject().put("product_id", product).put("purchase_token", purchase.purchaseToken).toString()
-            val request = FreeMinutes.identify(Request.Builder().url(BuildConfig.SERVICE_URL + "/v1/purchases"), context)
-                .post(body.toRequestBody("application/json".toMediaType())).build()
-            try {
-                http.newCall(request).execute().use { r ->
-                    val answer = JSONObject(r.body?.string() ?: "{}")
-                    if (!r.isSuccessful) { Log.w(TAG, "Server didn't count $product: ${r.code}"); return false }
-                    FreeMinutes.remember(context, answer.optBoolean("subscribed"), answer.optBoolean("out"))
-                }
-            } catch (e: Exception) { Log.w(TAG, "Couldn't send a purchase to the server", e); return false }
+            fun send(retried: Boolean): Boolean {
+                val request = FreeMinutes.identify(Request.Builder().url(BuildConfig.SERVICE_URL + "/v1/purchases"), context)
+                    .post(body.toRequestBody("application/json".toMediaType())).build()
+                return try {
+                    http.newCall(request).execute().use { r ->
+                        val raw = r.body?.string() ?: "{}"
+                        val answer = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+                        val errCode = answer.optJSONObject("error")?.optString("code").orEmpty()
+                        if (r.code == 403 && errCode == "device_unverified" && !retried &&
+                            FreeMinutes.register(context, again = true) != null) {
+                            return send(true)
+                        }
+                        if (!r.isSuccessful) { Log.w(TAG, "Server didn't count $product: ${r.code}"); return false }
+                        FreeMinutes.remember(context, answer.optBoolean("subscribed"), answer.optBoolean("out"))
+                        true
+                    }
+                } catch (e: Exception) { Log.w(TAG, "Couldn't send a purchase to the server", e); false }
+            }
+            if (!send(false)) return false
             if (product == HOURS) {
                 c.consumeAsync(ConsumeParams.newBuilder().setPurchaseToken(purchase.purchaseToken).build()) { _, _ -> }
             } else if (!purchase.isAcknowledged) {
