@@ -579,6 +579,8 @@ class WhisperAccessibilityService : AccessibilityService() {
                         }
                         activeAppPackage()?.let { savePosition(it, params) }
                     }
+                    // The mic may have snapped to the edge or gone back; the cancel X follows it.
+                    placeCancel()
                     true
                 }
                 MotionEvent.ACTION_CANCEL -> {
@@ -739,7 +741,11 @@ class WhisperAccessibilityService : AccessibilityService() {
         val ringSize = (RING_DP * dp).toInt()
         val step = ringSize + (CANCEL_GAP_DP * dp).toInt()
         p.x = mic.x
-        p.y = if (mic.y + step + ringSize <= screenH) mic.y + step else maxOf(0, mic.y - step)
+        // The buttons' area starts under the status bar and ends above the navigation bar, so the
+        // full screen height would put the X under the mic and off the bottom.
+        val area = android.graphics.Rect().also { view.getWindowVisibleDisplayFrame(it) }
+        val bottom = if (area.height() > 0) area.height() else screenH
+        p.y = if (mic.y + step + ringSize <= bottom) mic.y + step else maxOf(0, mic.y - step)
         try {
             (getSystemService(WINDOW_SERVICE) as WindowManager).updateViewLayout(view, p)
         } catch (e: Exception) {
