@@ -7,9 +7,9 @@ Word for Word spans three flavors of one Android codebase, two Cloudflare Worker
 ```mermaid
 flowchart TD
     subgraph Phone["Android Device (Android 6+, minSdk 23, arm64-v8a)"]
-        App["Word for Word App\nMainActivity / HistoryActivity / ShareActivity / SubscribeActivity"]
-        Svc["WhisperAccessibilityService\nFloating Mic + Key Shortcut + AudioRecord + OggOpus.Stream"]
-        Local["Private App Storage\nSharedPreferences + filesDir/history.json + filesDir/audio/"]
+        App["Word for Word App\nMainActivity (paged settings) / HistoryActivity / ShareActivity / SubscribeActivity"]
+        Svc["WhisperAccessibilityService\nFloating Mic + Cancel X + Key Shortcut + AudioRecord\nOggOpus.Stream / SileroVad + PauseSplitter / ElevenLabsLive"]
+        Local["Private App Storage\nSharedPreferences + filesDir/history.json + filesDir/audio/ + silero-vad-v6.bin"]
         App <--> Local
         Svc <--> Local
     end
@@ -33,19 +33,21 @@ flowchart TD
 
     subgraph External["External Services"]
         OpenRouter["OpenRouter Speech API\n/api/v1/audio/transcriptions"]
+        ElevenLabs["ElevenLabs Realtime STT\nwss://.../speech-to-text/realtime\n(Own key only)"]
         GooglePlay["Google Play APIs\nPlay Integrity + Android Publisher v3"]
         PostHog["PostHog Analytics\nAnonymous counts only"]
         YiddishHost["Yiddish Model Backends\nDeveloper PC + Modal cloud fallback"]
         AdminSite["Admin Dashboard (External)\nyiddishvoicetotext.com\nReads/writes D1 models, grants, failed_checks"]
-        GitHub["GitHub Releases & Pages\nAPKs + privacy policy"]
+        GitHub["GitHub Releases, Raw Models & Pages\nAPKs + silero-vad-v6.bin + privacy policy"]
     end
 
     Svc -->|"Own OpenRouter key\nDirect HTTPS"| OpenRouter
+    Svc -->|"Live + own ElevenLabs key\nDirect WebSocket (16 kHz PCM)"| ElevenLabs
     Svc -->|"Play build (no key) or Access Code\nHTTPS /v1/transcriptions"| ApiWorker
     App -->|"Usage / Purchases / Register\nHTTPS /v1/*"| ApiWorker
     Svc -->|"Yiddish hold / shortcut (WAV)\nHTTPS /api/transcribe & /api/warm"| YiddishWorker
     App -->|"Shared Yiddish file\nHTTPS /api/job & /api/job/status"| YiddishWorker
-    App -->|"GitHub builds update check"| GitHub
+    App -->|"Update check & on-demand Silero VAD weights"| GitHub
     Phone -->|"Optional anonymous telemetry"| PostHog
 
     ApiWorker -->|"Proxied audio + model selection"| OpenRouter
@@ -56,7 +58,7 @@ flowchart TD
 
 ## 2. Core Dictation, Hold & Text Insertion Flow
 
-This sequence shows the critical path for a cloud dictation through Word for Word's server (the Play build with no user API key, or any build using an access link). Note how connection warming and Opus encoding overlap speech so post-stop latency stays under 50 ms.
+This sequence shows the critical path for a standard cloud dictation through Word for Word's server (the Play build with no user API key, or any build using an access link). Connection warming and Opus encoding overlap speech so post-stop latency stays under 50 ms; a side cancel `✕` overlay lets the user discard standard takes mid-recording.
 
 ```mermaid
 sequenceDiagram
@@ -111,6 +113,17 @@ sequenceDiagram
     end
 ```
 
+### 2.1 Live Transcription Modes (`type_while_talking`, off by default)
+
+When **Live transcription** is enabled (Transcription settings), the cancel `✕` is hidden (already-typed text cannot be undone) and cloud takes use one of two live paths instead of waiting for stop:
+
+1. **OpenRouter pause-splitting (default when no ElevenLabs key is set):**
+   - `SileroVad` + `SpeechGate` classify 32 ms (512-sample) 16 kHz frames on-device (400 ms quiet padding around speech, ≥250 ms minimum speech, 500 ms pause cut; pure silence is never uploaded).
+   - `PauseSplitter` emits each finished speech chunk to `CloudTranscription.run()` while recording continues. Returned pieces are typed strictly in order (`pieceAnswers`), with `PauseSplitter.carryOn()` lowercasing a chunk's initial word when the previous piece did not end a sentence (preserving `"I"`/`"I'..."` and all-caps words). Yiddish takes are never split.
+2. **ElevenLabs Scribe v3 Live (when the user sets their own `elevenlabs_key`):**
+   - `ElevenLabsLive` opens a direct WebSocket (`wss://api.elevenlabs.io/v1/speech-to-text/realtime`, `model_id=scribe_v3_live`, `audio_format=pcm_16000`, `commit_strategy=vad`) using ElevenLabs' own defaults and streams every mic read immediately (including silence; billed directly to the user's ElevenLabs account, never proxied through `server/`).
+   - On Android 13+, `WhisperAccessibilityService.typeDraft()` types `partial_transcript` guesses immediately via `currentInputConnection` (deleting and retyping only the changed suffix) and replaces them with each `committed_transcript`; if the user moves the cursor or edits (`draftOk = false`), live drafting pauses for that stretch and falls back to `injectText()` on commit. Older Android builds inject each `committed_transcript`. On stop, unfinished speech is committed with 10 ms of silence; disconnects or API errors stop the take and save unfinished audio to `HistoryStore`.
+
 ## 3. Billing Buckets & Plan-Second Accounting
 
 ```mermaid
@@ -159,11 +172,12 @@ All 12 tables live in D1 database `word-for-word`:
 
 | Store | Location | Contents |
 | --- | --- | --- |
-| **Main preferences** | `SharedPreferences("phonewhisper")` | `api_key`, `cloud_model`, `custom_models`, `verbatim`, `language`, `vibrate`, `analytics`, `keep_history_forever`, `always_save_audio`, `show_with_cursor`, `cursor_hidden_apps`, `known_placeholders`, `shortcut_enabled`, `shortcut_keys`, `shortcut_yiddish_keys`, `shortcut_hold_ms`, `shortcut_block_key`, `acc_disclosure_agreed`, `acc_setup_phase`, `yiddish_training_consent`, `yiddish_install`, `device_token`, `access_code`, `access_who`, `plan_subscribed`, `plan_out`, `plan_out_month`. |
+| **Main preferences** | `SharedPreferences("phonewhisper")` | `api_key`, `elevenlabs_key`, `cloud_model`, `custom_models`, `verbatim`, `language`, `type_while_talking`, `vibrate`, `analytics`, `keep_history_forever`, `always_save_audio`, `show_with_cursor`, `cursor_hidden_apps`, `known_placeholders`, `shortcut_enabled`, `shortcut_keys`, `shortcut_yiddish_keys`, `shortcut_hold_ms`, `shortcut_block_key`, `acc_disclosure_agreed`, `acc_setup_phase`, `yiddish_training_consent`, `yiddish_install`, `device_token`, `access_code`, `access_who`, `plan_subscribed`, `plan_out`, `plan_out_month`. |
 | **Button positions** | `SharedPreferences("button_positions")` | Per-package overlay edge and vertical fraction (`"L,0.5"` or `"R,0.5"`). |
 | **Transcription history** | `filesDir/history.json` | JSON array of `{time, text, model, audio?, error?}` entries, atomically written via `.tmp` rename. Pruned at 24 hours unless `keep_history_forever` is true. |
 | **Saved audio** | `filesDir/audio/<time>.ogg\|wav` | Kept automatically for failed transcriptions and for all dictations when `always_save_audio` is enabled. Shared via `FileProvider` (`${applicationId}.files`). |
-| **Temporary decode cache** | `cacheDir/pcm*`, `cacheDir/shared*`, `cacheDir/update.apk` | Ephemeral decoded PCM for `ShareActivity` (deleted in `onDestroy`) and downloaded APK for `selfInstall`. |
+| **On-demand VAD weights** | `filesDir/silero-vad-v6.bin` | 1.2 MB little-endian float32 Silero VAD v6 weights downloaded from GitHub `main` (SHA-256 verified) only when Live transcription is enabled. |
+| **Temporary decode & debug cache** | `cacheDir/pcm*`, `cacheDir/shared*`, `cacheDir/update.apk`, `filesDir/fake-mic.pcm` (debug only) | Ephemeral decoded PCM for `ShareActivity` (deleted in `onDestroy`), downloaded APK for `selfInstall`, and optional 16 kHz PCM mic override used only in debug emulator tests. |
 
 ## 5. Security & Trust Boundaries
 
@@ -171,9 +185,10 @@ All 12 tables live in D1 database `word-for-word`:
    - Because the Android app is open source, anyone could forge `X-Device-Id` (SHA-256 of `"word-for-word:" + ANDROID_ID`).
    - On `play` release builds, `Integrity.token()` requests a Google Play Integrity Standard token bound to `requestHash = deviceId`.
    - `POST /v1/register` decodes it via Google Play Integrity API and requires `appRecognitionVerdict == "PLAY_RECOGNIZED"` for `com.isaacweber.wordforword` plus at least `MEETS_BASIC_INTEGRITY` (deliberately basic so GrapheneOS/rooted devices work).
-   - The server returns a stateless 64-hex HMAC-SHA256 `X-Device-Token` signed with `DEVICE_TOKEN_SECRET`.
-2. **Access Code Isolation:**
+   - The server returns a stateless 64-hex HMAC-SHA256 `X-Device-Token` signed with `DEVICE_TOKEN_SECRET`. Transient Play Integrity/network errors (`-3`, `-12`, `-18`, `-100`, `timeout`) do not lock out retries for the rest of the session, and `POST /v1/purchases` rejects unverified (`grantOnly`) devices so purchases are never acknowledged on phones that cannot spend subscription/credit hours.
+2. **Access Code & Own-Key Isolation:**
    - Access links carry a 12-character code (`X-Access-Code`), which authenticates requests even on GitHub builds (no Play Integrity).
+   - ElevenLabs Live (`ElevenLabsLive.kt`) runs strictly with the user's own `elevenlabs_key` directly against ElevenLabs—never through Word for Word's Worker or free minutes.
    - PostHog `captureDeepLinks` is explicitly set to `false` in `Analytics.kt` so access-link URLs are never leaked to analytics.
 3. **Abuse Prevention on `POST /v1/transcriptions`:**
    - **Strict payload allowlist (`forwardedBody`):** Only `model` (server-chosen), `input_audio.{data,format}`, optional `language`, and exact per-provider verbatim switches (`azure`, `elevenlabs`, `deepgram`, `assemblyai`) are forwarded to OpenRouter. Clients cannot inject provider routing, remote URLs, or paid add-on flags.
@@ -191,9 +206,10 @@ All 12 tables live in D1 database `word-for-word`:
 | Integration | Direction | Protocol / Auth | Code Location |
 | --- | --- | --- | --- |
 | **OpenRouter Speech API** | App (own key) or Worker → OpenRouter | HTTPS POST JSON, `Authorization: Bearer <key>` | `TranscriberClient.kt`, `server/src/index.ts` |
+| **ElevenLabs Realtime STT** | App (own key + Live mode) → ElevenLabs | WebSocket `wss://api.elevenlabs.io/v1/speech-to-text/realtime`, `xi-api-key` header | `ElevenLabsLive.kt` |
 | **Google Play Billing** | Play app ↔ Google Play Store | Play Billing Library 9.1.0 (`monthly`, `extra_hours_4`) | `app/src/play/.../Billing.kt` |
 | **Google Play Integrity** | Play app → Google Play; Worker → Google API | Standard Integrity API 1.6.0; OAuth2 JWT RS256 service account | `app/src/play/.../Integrity.kt`, `server/src/google.ts` |
 | **Google Android Publisher API v3** | Worker → Google API | OAuth2 JWT RS256 (`subscriptionsv2`, `products`, `voidedpurchases`) | `server/src/google.ts` |
 | **PostHog Analytics** | App → `https://us.i.posthog.com` | PostHog Android SDK 3.76.1 (public write-only project key) | `Analytics.kt`, `UploadTiming.kt` |
 | **Yiddish Model Worker (`yiddishtry`)** | App → `yiddishtry` → Worker RPC | HTTPS (`x-password` header + `X-Device-*` headers) + Cloudflare Service Binding `Yiddish` | `YiddishServer.kt`, `server/src/worker.ts` |
-| **GitHub Releases API** | `browser` / `selfInstall` app → GitHub | HTTPS GET `/repos/isaacweber613/word-for-word/releases/latest` | `Updater.kt`, `src/browser/UpdateAction.kt`, `src/selfInstall/UpdateAction.kt` |
+| **GitHub Releases & Raw Models** | App → GitHub | HTTPS GET `/releases/latest` (`browser`/`selfInstall`) & `raw.githubusercontent.com/.../models/silero-vad-v6.bin` (SHA-256 verified) | `Updater.kt`, `SileroVad.kt`, `src/browser/UpdateAction.kt`, `src/selfInstall/UpdateAction.kt` |

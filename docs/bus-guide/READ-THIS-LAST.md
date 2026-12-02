@@ -4,10 +4,10 @@ If you just inherited Word for Word cold, here is the candid, unvarnished orient
 
 ## The 5 Most Fragile / Subtle Parts of the Codebase
 
-### 1. Text Injection Across Android Versions & Target Apps (`WhisperAccessibilityService.kt`)
+### 1. Text Injection & Live Drafting Across Android Versions (`WhisperAccessibilityService.kt`)
 - **Why it is tricky:** Android apps handle Accessibility text insertion wildly inconsistently (WhatsApp placeholder quirks, Termux requiring paste, Grok in X silently ignoring `ACTION_SET_TEXT`, Telegram failing read-back after `commitText`).
-- **How it works today (`0.9.25`):** Android 13+ uses `inputMethod?.currentInputConnection?.commitText(...)` with **no read-back** (reading back caused false error banners in Telegram). Older Android or missing input connections use `ACTION_SET_TEXT` + immediate `checkTextLanded()` read-back + clipboard copy on drop, or `ACTION_PASTE` when `ACTION_SET_TEXT` returns false.
-- **Rule of thumb:** Never add fixed `postDelayed` waits to text injection, never re-enable read-back on `commitText`, and never log `node.text`.
+- **How it works today (`0.9.33`):** Android 13+ uses `inputMethod?.currentInputConnection?.commitText(...)` with **no read-back** (reading back caused false error banners in Telegram). For ElevenLabs Live partial updates, `typeDraft()` uses `getSurroundingText()` + `deleteSurroundingText()` + `commitText()` to patch only the changed suffix in place, stopping live drafting for that stretch if the user edits or moves the cursor (`draftOk = false`) and falling back to `injectText()` on final commit. Older Android or missing input connections use `ACTION_SET_TEXT` + immediate `checkTextLanded()` read-back + clipboard copy on drop, or `ACTION_PASTE` when `ACTION_SET_TEXT` returns false.
+- **Rule of thumb:** Never add fixed `postDelayed` waits to text injection, never re-enable read-back on standard `commitText`, and never log `node.text`.
 
 ### 2. Atomic D1 Hold & Billing Math (`server/src/store.ts` & `server/src/index.ts`)
 - **Why it is tricky:** Every subtle bug here costs real money or steals paid hours. The SQL in `d1Store` relies on exact `db.batch()` ordering and SQLite `changes() = 1` guards across `reserve`, `settle`, `holdTake`, `settleTake`, `addTopup`, and `takeBackTopups`.
@@ -20,11 +20,12 @@ If you just inherited Word for Word cold, here is the candid, unvarnished orient
 - **Why it is tricky:** Android's built-in `MediaMuxer` produces Ogg files that MAI-Transcribe 2 rejects, which is why `OggWriter.kt` manually packs RFC 7845 pages and CRC-32 checksums. Meanwhile, `server/src/index.ts:audioLength()` parses those exact Opus TOC bytes on the server to enforce holds.
 - **Rule of thumb:** Never block inside `OggOpus.Encoder.drain(wait = false)` during recording, never bypass `opusStream` in `CloudTranscription.run()`, and keep `OggWriter.kt` and `server/src/index.ts:oggOpusSeconds()` strictly in sync.
 
-### 4. Flavor Split, Signing Keys & Play Compliance (`app/build.gradle.kts`, `src/play/`, `src/selfInstall/`)
+### 4. Flavor Split, Signing Keys, On-Demand VAD Weights & Play Compliance (`app/build.gradle.kts`, `src/play/`, `src/selfInstall/`, `models/`)
 - **Why it is tricky:** Three flavors (`browser`, `selfInstall`, `play`) share `src/main/`, while `browser` + `selfInstall` share `src/github/`.
   - Putting `REQUEST_INSTALL_PACKAGES` in `src/main/` gets `browser` flagged by Play Protect and `play` rejected by Play Store.
   - Signing GitHub APKs with the Play upload key breaks in-place upgrades for all existing GitHub users.
   - Adding unrequested consent dialogs or mentioning Yiddish/PCs in Play release notes violates explicit project policy in `AGENTS.md`.
+  - Installed phones download `models/silero-vad-v6.bin` directly from `main` and check its hardcoded SHA-256 in `SileroVad.kt`—moving or changing that file breaks Live transcription activation.
 - **Rule of thumb:** Always test/compile all three flavors (`./gradlew testBrowserDebugUnitTest testPlayDebugUnitTest compileSelfInstallDebugKotlin`) and check APK size delta (`>5%` needs approval).
 
 ### 5. Cross-Worker `Yiddish` RPC & Shared D1 Coupling (`server/src/worker.ts`)
@@ -37,7 +38,7 @@ If you just inherited Word for Word cold, here is the candid, unvarnished orient
 
 ## Biggest Time-Wasting Pitfalls to Avoid
 
-1. **Trying to test Play Integrity or Play Billing on a standard emulator:** `google_apis` AVDs have no Play Store. Debug builds also short-circuit `FreeMinutes.register()` (`!BuildConfig.DEBUG`). Use unit/Miniflare tests for server logic and a real phone on Play Closed Testing for end-to-end Billing/Integrity.
+1. **Trying to test Play Integrity or Play Billing on a standard emulator:** `google_apis` AVDs have no Play Store. Debug builds also short-circuit `FreeMinutes.register()` (`!BuildConfig.DEBUG`). (Note: `0.9.26` fixed transient Play Integrity/network errors so offline starts no longer lock out registration for the session.) Use unit/Miniflare tests for server logic and a real phone on Play Internal/Closed Testing for end-to-end Billing/Integrity.
 2. **Debugging the floating mic while UI-automator is attached:** Accessibility-based UI inspection tools pause `WhisperAccessibilityService`. Close the snapshot session and tap via `adb shell input tap`.
 3. **Testing keyboard shortcuts with `adb shell input keyevent`:** Synthetic `input keyevent` events do not reach `AccessibilityService.onKeyEvent()`. Use `sendevent` on an AVD with `hw.keyboard=yes`.
 4. **Booting the emulator while running Gradle release builds on a memory-constrained machine:** `scripts/release.sh` intentionally runs Gradle *first* and boots the emulator *after* to avoid OOM crashes. Don't run them simultaneously.
@@ -48,7 +49,7 @@ If you just inherited Word for Word cold, here is the candid, unvarnished orient
 
 ## First 5 Minutes Checklist (Before Making Any Edit)
 
-1. **Read [`AGENTS.md`](../../AGENTS.md)** (76 lines) so active project rules, flavor policies, and Play restrictions are fresh in context.
+1. **Read [`AGENTS.md`](../../AGENTS.md)** (100 lines) so active project rules, flavor policies, and Play restrictions are fresh in context.
 2. **Check git state & recent commits:**
    ```bash
    git status -sb
@@ -59,4 +60,4 @@ If you just inherited Word for Word cold, here is the candid, unvarnished orient
    - Android changes: `./gradlew testBrowserDebugUnitTest testPlayDebugUnitTest compileSelfInstallDebugKotlin`
    - Server changes: `cd server && npm test`
 4. **Check flavor impact:** Ask yourself whether your change affects `play`, `browser`, `selfInstall`, or `server/` (and whether `PRIVACY.md` / `docs/privacy.html` needs updating).
-5. **Confirm scope & size:** Never touch model choices in D1, never invent rate limits or recording caps, never log user text or secrets, and measure APK size if adding assets or dependencies.
+5. **Confirm scope & size:** Never touch model choices in D1, never invent rate limits or recording caps, never move `models/silero-vad-v6.bin` without updating `SileroVad.kt`, never log user text or secrets, and measure APK size if adding assets or dependencies.

@@ -17,8 +17,8 @@ This file records the major architectural decisions found in git history, `AGENT
 - **Invariant:** Every feature change ships to all three flavors, and every GitHub release attaches both `WordForWord.apk` and `WordForWordSelfUpdate.apk` with exact filenames (each flavor's `Updater` looks up `BuildConfig.APK_NAME`).
 
 ### ADR-03: Separate Signing Keys for GitHub vs. Google Play
-- **Decision:** GitHub APKs continue to be signed with the developer debug keystore; Google Play AABs are signed with the private upload keystore (`keystore.properties`) and re-signed by Play App Signing.
-- **Why:** Existing GitHub installs cannot upgrade over a different signing key without uninstalling and losing local settings/history. Both signing certificate SHA-256 fingerprints are listed in `ASSET_LINKS` (`server/src/index.ts`) so Android App Links work on both distributions.
+- **Decision:** GitHub APKs continue to be signed with the developer debug keystore; Google Play AABs are signed with the private upload keystore (`keystore.properties`) and re-signed by Play App Signing. Signing keys are backed up encrypted in a separate private secrets repository (never committed to this public repo).
+- **Why:** Existing GitHub installs cannot upgrade over a different signing key without uninstalling and losing local settings/history. Both Play App Signing SHA-256 fingerprints (`BC:1E:...` and `D3:6A:...`) plus the GitHub debug certificate fingerprint (`90:79:...`) are listed in `ASSET_LINKS` (`server/src/index.ts`) so Android App Links work across all installs.
 
 ### ADR-04: Streaming Ogg Opus via Custom `OggWriter.kt` + `<50 ms` Post-Stop Gate (0.9.6–0.9.9)
 - **Decision:** Compress speech to 24 kbps Ogg Opus *while recording* (`OggOpus.Stream`) using Android's `MediaCodec` + a custom pure-Kotlin RFC 7845 muxer (`OggWriter.kt`), warm the HTTP connection on record start (`CloudTranscription.warm`), and gate every GitHub release with `AfterStopSpeedTest`.
@@ -66,6 +66,22 @@ This file records the major architectural decisions found in git history, `AGENT
 - **Decision:** Keep failed transcription audio in `HistoryStore` (with Play/Save/Share and retry) so users never lose speech due to network/quota failures. Stop watching `TYPE_VIEW_TEXT_CHANGED` or uploading user corrections after Yiddish takes (removed in 0.9.3).
 - **Why:** Eliminates silent speech loss while simplifying Accessibility privacy guarantees ("reads only the focused text box, never saves or shares it").
 
+### ADR-12: Live Transcription — Pure-Kotlin Silero VAD & Own-Key ElevenLabs Live, Plus Side Cancel `✕` (0.9.27–0.9.33)
+- **Decision:**
+  - Add optional **Live transcription** (`type_while_talking`, off by default) in Transcription settings.
+  - For OpenRouter (which has no streaming STT endpoint), implement Silero VAD v6 in pure Kotlin (`SileroVad.kt`, matching `onnxruntime` to `1e-6`), download its 1.2 MB weights (`models/silero-vad-v6.bin`, SHA-256 checked) only when the user enables the toggle, drop silence outside a 400 ms pad (`SpeechGate.kt`), cut chunks at 500 ms pauses (`PauseSplitter.kt`), and lowercase mid-sentence continuations via `PauseSplitter.carryOn()`. Yiddish takes are not split.
+  - When the user enters their own ElevenLabs API key (`elevenlabs_key`), stream directly over WebSocket to ElevenLabs Scribe v3 Live (`ElevenLabsLive.kt`) using ElevenLabs' own defaults (`commit_strategy=vad`, every mic read sent immediately including silence) and type/fix partial guesses in place on Android 13+ (`typeDraft()`). Never run ElevenLabs Live on the app's own keys or free minutes.
+  - Show a light-red cancel `✕` overlay level with the mic (one mic-width + 64 dp toward the middle of the screen) during standard recording, and hide it when Live transcription is on.
+- **Why:**
+  - Pure Kotlin + on-demand weights avoids shipping a multi-MB ONNX Runtime `.so` or inflating the base APK for users who leave Live transcription off.
+  - Simple energy/loudness VAD was tested and rejected (dropped ~10% of long pauses on 231 real takes because room noise rivals soft speech).
+  - MAI-Transcribe 2 ignores OpenRouter's `prompt` field, so `carryOn()` prevents stray capitals after mid-sentence pauses (preserving `"I"` and all-caps words).
+  - ElevenLabs' defaults avoid artificial client-side delays; hiding cancel `✕` in Live mode reflects that already-typed chunks cannot be taken back.
+
+### ADR-13: Paged Settings UI with Top Back Bar (0.9.30)
+- **Decision:** Replace the single long settings screen and blue section headers in `MainActivity` with in-place pages (`page()`, `openPage()`) sharing a top back arrow (`BackBar.kt`, also used by `HistoryActivity`), and hide the `Status` row once setup is complete.
+- **Why:** As settings grew (Live transcription, ElevenLabs key, cursor-visibility exceptions, shortcuts, billing, privacy, backup), grouped pages keep the top-level screen uncluttered while Android's system back gesture naturally returns to the main page.
+
 ---
 
 ## Hard Invariants ("NEVER Break These")
@@ -81,3 +97,5 @@ This file records the major architectural decisions found in git history, `AGENT
 9. **Always deploy D1 migrations before Worker code, and `server/` before `yiddishtry`:** `store.ts` gracefully tolerates missing hold tables during rollout (`noTable`), but schema changes must land first.
 10. **Never clamp `credit` to `0` inside `charge()` / `settle()`:** Negative `credit` balances during concurrent holds prevent creating phantom hours when another hold releases; only `addTopup()` floors from `0`.
 11. **Do not stop the live PC Yiddish model server to test fallback:** Use Miniflare (`local.test.ts` / `yiddish-e2e.test.ts`) or preview deployments instead.
+12. **Do not move or alter `models/silero-vad-v6.bin` without updating `SileroVad.kt`:** Installed apps download that exact path on `main` and verify its hardcoded SHA-256; breaking the URL or hash prevents phones from enabling Live transcription.
+13. **ElevenLabs Live uses the user's own key only:** Never proxy ElevenLabs Live through `server/` or charge it against free minutes.
