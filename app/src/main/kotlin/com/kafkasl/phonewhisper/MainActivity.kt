@@ -61,6 +61,7 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) importSettings(uri)
     }
     private lateinit var keyRowSub: TextView
+    private lateinit var elevenRowSub: TextView
     private lateinit var planRow: LinearLayout
     private lateinit var planRowTitle: TextView
     private lateinit var planRowSub: TextView
@@ -224,6 +225,11 @@ class MainActivity : AppCompatActivity() {
         val keyRow = settingsRow("OpenRouter API Key", "Tap to set") { promptApiKey() }
         keyRowSub = keyRow.findViewWithTag("subtitle")
         transcriptionPage.addView(keyRow)
+
+        // Isaac (2026-12-01): with your own ElevenLabs key, Live transcription uses Scribe v3 Live.
+        val elevenRow = settingsRow("ElevenLabs API Key", "") { promptElevenLabsKey() }
+        elevenRowSub = elevenRow.findViewWithTag("subtitle")
+        transcriptionPage.addView(elevenRow)
 
         // Local Models section
         modelContainer = vertical(0)
@@ -950,6 +956,10 @@ class MainActivity : AppCompatActivity() {
                          else if (apiKey.length > 7) "${apiKey.take(6)}...${apiKey.takeLast(4)}" 
                          else "Set"
 
+        val elevenKey = prefs().getString(WhisperAccessibilityService.PREF_ELEVENLABS_KEY, "") ?: ""
+        elevenRowSub.text = "For ElevenLabs Live" +
+            (if (elevenKey.length > 7) " · ${elevenKey.take(6)}...${elevenKey.takeLast(4)}" else if (elevenKey.isNotBlank()) " · Set" else "")
+
         val prompt = currentPrompt()
         promptRowSub.text = prompt
 
@@ -1147,6 +1157,26 @@ class MainActivity : AppCompatActivity() {
             }
             .show()
         if (fromSetup) setupDialog = dialog
+    }
+
+    private fun promptElevenLabsKey() {
+        val input = EditText(this).apply {
+            isSingleLine = true
+            setText(prefs().getString(WhisperAccessibilityService.PREF_ELEVENLABS_KEY, ""))
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("ElevenLabs API Key")
+            .setMessage("With your own ElevenLabs key, Live transcription uses ElevenLabs' Scribe v3 Live.")
+            .setView(input.apply { setPadding(dp(24), dp(8), dp(24), dp(8)) })
+            .setPositiveButton("Save") { _, _ ->
+                prefs().edit().putString(WhisperAccessibilityService.PREF_ELEVENLABS_KEY, input.text.toString().trim()).apply()
+                refresh()
+            }
+            .setNeutralButton("Get a key") { _, _ ->
+                startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://elevenlabs.io/app/settings/api-keys")))
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     /** Asks OpenRouter whether the saved key works, and says so either way. */

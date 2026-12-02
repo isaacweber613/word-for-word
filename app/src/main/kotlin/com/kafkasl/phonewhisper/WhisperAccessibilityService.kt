@@ -63,6 +63,8 @@ class WhisperAccessibilityService : AccessibilityService() {
 
         /** Setting, off by default: type each piece at a pause while you keep talking (see PauseSplitter). */
         const val PREF_LIVE = "type_while_talking"
+        /** The person's own ElevenLabs key: with it, Live transcription streams to Scribe v3 Live (ElevenLabsLive). */
+        const val PREF_ELEVENLABS_KEY = "elevenlabs_key"
         /** Setting: show the button when a text box has the cursor, not only with the keyboard open. */
         const val PREF_SHOW_WITH_CURSOR = "show_with_cursor"
         /** Apps where the button shows only with the keyboard open (dropped on the X there). */
@@ -115,6 +117,11 @@ class WhisperAccessibilityService : AccessibilityService() {
     // "Live transcription" (PREF_LIVE): each piece is sent at a pause and typed in order.
     /** Cuts the take at pauses; null when the setting is off and for Yiddish takes. */
     private var splitter: PauseSplitter? = null
+    /** With an ElevenLabs key: lets only speech through to [eleven], marking each pause. Null otherwise. */
+    private var gate: SpeechGate? = null
+    private var eleven: ElevenLabsLive? = null
+    /** An ElevenLabs take failed and said so, so its end shows no other message. */
+    private var elevenFailed = false
     /** Changes with every take and on cancel, so a piece still on its way from an earlier take is never typed. */
     private var liveTake = 0
     private var piecesSent = 0
@@ -379,6 +386,8 @@ class WhisperAccessibilityService : AccessibilityService() {
         // background, since the recording thread runs until the state leaves RECORDING.
         state = State.IDLE
         liveTake++
+        eleven?.cancel()
+        eleven = null
         handler.removeCallbacksAndMessages(null)
         try { audioRecord?.stop() } catch (_: Exception) {}
         audioRecord?.release()
@@ -704,7 +713,7 @@ class WhisperAccessibilityService : AccessibilityService() {
             button?.setImageResource(if (state == State.RETRY) R.drawable.ic_retry else R.drawable.ic_mic)
             applyKeepScreenOn()
             // Not with "Live transcription": pieces already typed can't be taken back (Isaac, 2026-12-01).
-            showCancel(state == State.RECORDING && splitter == null)
+            showCancel(state == State.RECORDING && splitter == null && gate == null)
         }
         // Every state change goes through here; once back to idle, hide again if the keyboard closed.
         scheduleVisibilityUpdate()
@@ -973,16 +982,28 @@ class WhisperAccessibilityService : AccessibilityService() {
         // "Live transcription": pieces are cut at pauses and compressed as they're sent. Without the
         // speech detector's download, the take records the usual way.
         val vad = if (!yiddish && prefs().getBoolean(PREF_LIVE, false)) SileroVad.weights(this)?.let { SileroVad(it) } else null
-        val split = vad?.let { v -> PauseSplitter { v.probability(it) } }
-        splitter = split
+        // With the person's own ElevenLabs key, the speech streams to Scribe v3 Live (Isaac, 2026-12-01);
+        // otherwise pieces go through OpenRouter at each pause.
+        val elevenKey = prefs().getString(PREF_ELEVENLABS_KEY, "")?.trim().orEmpty()
         val take = ++liveTake
+        val g = vad?.takeIf { elevenKey.isNotEmpty() }?.let { v -> SpeechGate { v.probability(it) } }
+        val split = vad?.takeIf { g == null }?.let { v -> PauseSplitter { v.probability(it) } }
+        splitter = split
+        gate = g
+        elevenFailed = false
+        val el = g?.let {
+            ElevenLabsLive(elevenKey, ElevenLabsLive.languageCode(prefs().getString("language", "auto") ?: "auto"),
+                prefs().getBoolean("verbatim", false), elevenListener(take))
+        }
+        eleven = el
         piecesSent = 0; piecesTyped = 0; pieceAnswers.clear(); liveStopped = false; lastPiece = null
         // Cloud takes compress while recording and open the upload connection now, so the text
         // comes back sooner after the stop. Yiddish takes go to the PC as WAV.
-        val opus = if (yiddish || split != null) null else OggOpus.Stream.start()
+        val opus = if (yiddish || split != null || g != null) null else OggOpus.Stream.start()
         opusStream = opus
-        if (!yiddish) CloudTranscription.warm(this)
-        Analytics.track("recording_started", mapOf("via" to via, "live" to (split != null)))
+        if (!yiddish && g == null) CloudTranscription.warm(this)
+        Analytics.track("recording_started", mapOf("via" to via, "live" to (split != null || g != null),
+            "engine" to if (g != null) "elevenlabs" else "openrouter"))
         yiddishTake = yiddish
         state = State.RECORDING
         setBusy(false)
@@ -997,7 +1018,9 @@ class WhisperAccessibilityService : AccessibilityService() {
             while (state == State.RECORDING && audioRecord === rec) {
                 val n = rec.read(buf, 0, buf.size)
                 if (n > 0) {
-                    if (split != null) {
+                    if (g != null) {
+                        for (e in g.feed(buf, n)) el?.handle(e)
+                    } else if (split != null) {
                         for (piece in split.feed(buf, n)) handler.post { sendPiece(take, piece) }
                     } else {
                         out.write(buf, 0, n)
@@ -1026,6 +1049,17 @@ class WhisperAccessibilityService : AccessibilityService() {
         audioRecord?.stop()
         audioRecord?.release()
         audioRecord = null
+
+        val g = gate
+        if (g != null) {
+            gate = null
+            pcmStream = null
+            val el = eleven
+            g.finish().forEach { el?.handle(it) }
+            // The button stays busy until the last words come back (elevenListener's onDone).
+            el?.finish()
+            return
+        }
 
         val split = splitter
         if (split != null) {
@@ -1058,6 +1092,9 @@ class WhisperAccessibilityService : AccessibilityService() {
         // Pieces already typed stay; pieces still on their way are not typed.
         liveTake++
         splitter = null
+        gate = null
+        eleven?.cancel()
+        eleven = null
         liveStopped = false
         try { audioRecord?.stop() } catch (_: Exception) {}
         audioRecord?.release()
@@ -1120,6 +1157,60 @@ class WhisperAccessibilityService : AccessibilityService() {
         if (result.errorCode in FreeMinutes.OUT_CODES && state == State.RECORDING) stopAndTranscribe()
         val say = { showFeedback("$msg\nSaved in History.", 4000) }
         if (!SubscribeSheet.offer(this, msg) { say() }) say()
+    }
+
+    /** ElevenLabs' answers for take [take], on the main thread; ignored once the take is canceled or replaced. */
+    private fun elevenListener(take: Int) = object : ElevenLabsLive.Listener {
+        override fun onText(text: String, pcm: ByteArray) {
+            handler.post {
+                if (take != liveTake) return@post
+                val ctx = this@WhisperAccessibilityService
+                historyWriter.execute {
+                    try {
+                        if (HistoryStore.alwaysSaveAudio(ctx) && pcm.isNotEmpty())
+                            HistoryStore.addWithAudio(ctx, System.currentTimeMillis(), pcm, text, ElevenLabsLive.HISTORY_MODEL)
+                        else HistoryStore.add(ctx, text, ElevenLabsLive.HISTORY_MODEL)
+                    } catch (e: Exception) { Log.w(TAG, "Couldn't save to history", e) }
+                }
+                injectText(text)
+            }
+        }
+
+        override fun onFailure(message: String, pcm: ByteArray, fatal: Boolean) {
+            handler.post {
+                if (take != liveTake) return@post
+                elevenFailed = true
+                Analytics.track("live_failed", mapOf("engine" to "elevenlabs", "fatal" to fatal))
+                // Kept in History with its audio, where it can be sent again.
+                if (pcm.isNotEmpty()) {
+                    val ctx = this@WhisperAccessibilityService
+                    val time = System.currentTimeMillis()
+                    historyWriter.execute { HistoryStore.addWithAudio(ctx, time, pcm, "", ElevenLabsLive.HISTORY_MODEL, message) }
+                }
+                showFeedback(if (pcm.isNotEmpty()) "$message\nSaved in History." else message, 4000)
+            }
+        }
+
+        override fun onDone(sentAny: Boolean) {
+            handler.post {
+                if (take != liveTake) return@post
+                eleven = null
+                // A bad key or no credits while still talking: the recording stops.
+                if (state == State.RECORDING) {
+                    try { audioRecord?.stop() } catch (_: Exception) {}
+                    audioRecord?.release()
+                    audioRecord = null
+                    gate = null
+                    pcmStream = null
+                    stopPulse()
+                    buzz()
+                }
+                if (!sentAny && !elevenFailed) { reset("No speech heard. Nothing was sent."); return@post }
+                state = State.IDLE
+                setBusy(false)
+                setAppearance(COLOR_IDLE)
+            }
+        }
     }
 
     private fun finishLive() {
