@@ -58,6 +58,9 @@ class ElevenLabsLive(
             OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).build()
         }
 
+        /** Base64 for the audio; unit tests swap in the JVM's own (android.util.Base64 is only on phones). */
+        internal var base64: (ByteArray) -> String = { Base64.encodeToString(it, Base64.NO_WRAP) }
+
         /** ElevenLabs' code for a picker language; "tl" is Filipino, "fil" to ElevenLabs. Null lets it guess. */
         fun languageCode(language: String): String? = when (language) {
             "auto", "yi" -> null
@@ -140,7 +143,7 @@ class ElevenLabsLive(
     private fun send(pcm: ByteArray, commit: Boolean) {
         val json = JSONObject()
             .put("message_type", "input_audio_chunk")
-            .put("audio_base_64", Base64.encodeToString(pcm, Base64.NO_WRAP))
+            .put("audio_base_64", base64(pcm))
             .put("commit", commit)
             .put("sample_rate", 16000)
         ws?.send(json.toString())
