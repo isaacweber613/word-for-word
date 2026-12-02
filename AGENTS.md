@@ -30,7 +30,7 @@ Measure every change that grows the APK or installed size. Up to +5%: proceed an
 ## Releasing
 
 - **GitHub:** Bump `versionCode` and `versionName` in `app/build.gradle.kts`, commit and push, write release notes to a file, and run `./scripts/release.sh <notes-file>`. It runs unit tests, builds/signs both APKs, runs `AfterStopSpeedTest` on an emulator (after-stop compression and stop-to-upload must each take under 50 ms on a 15 s speech clip; boots `WFW_AVD`, default `FlashDim_Pixel_10_Pro_XL_API_37`, hidden if none is running and shuts it down after), and publishes both APKs while keeping older releases up. Blip APKs to Isaac's phone only when asked.
-- **Google Play:** Run `./scripts/play-bundle.sh` to build `WordForWordPlay.aab`. Upload every release (Isaac, 2026-12-01, dropped the old once-every-1-2-days batching). Always upload to **internal and closed testing together** so Isaac (whose phone is on closed testing) stays on the same version as everyone.
+- **Google Play:** Run `./scripts/play-bundle.sh` to build `WordForWordPlay.aab`. Upload every release (Isaac, 2026-12-01, dropped the old once-every-1-2-days batching). Always upload to **internal and closed testing together**. Isaac's phone is on internal testing (since 2026-12-01: updates arrive with no Google review); closed testing (the Google Group) gets each version after review.
 - **Release notes and store text:** Describe what users get only. Never mention Isaac's PC or where servers run (only the privacy policy and Yiddish consent screen disclose that). Leave Yiddish out of Play release notes ("halfway a hidden feature").
 - **CI fallback:** `.github/workflows/check.yml` builds and runs unit tests on GitHub when the PC is short on RAM.
 
