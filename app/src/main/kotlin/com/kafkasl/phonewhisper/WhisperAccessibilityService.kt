@@ -27,6 +27,7 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import java.io.ByteArrayOutputStream
+import java.io.File
 import kotlin.concurrent.thread
 import kotlin.math.abs
 
@@ -122,6 +123,14 @@ class WhisperAccessibilityService : AccessibilityService() {
     private var eleven: ElevenLabsLive? = null
     /** An ElevenLabs take failed and said so, so its end shows no other message. */
     private var elevenFailed = false
+    /**
+     * ElevenLabs' words for the stretch being spoken, as typed into the box so far (with the space
+     * typed before them). They're replaced as better guesses come, and by the final words. Empty
+     * between stretches.
+     */
+    private var draft = ""
+    /** False once the box no longer ends with [draft] (the person moved the cursor or typed): no more guesses this stretch. */
+    private var draftOk = true
     /** Changes with every take and on cancel, so a piece still on its way from an earlier take is never typed. */
     private var liveTake = 0
     private var piecesSent = 0
@@ -986,7 +995,8 @@ class WhisperAccessibilityService : AccessibilityService() {
         // otherwise pieces go through OpenRouter at each pause.
         val elevenKey = prefs().getString(PREF_ELEVENLABS_KEY, "")?.trim().orEmpty()
         val take = ++liveTake
-        val g = vad?.takeIf { elevenKey.isNotEmpty() }?.let { v -> SpeechGate { v.probability(it) } }
+        // Speech goes out from its first frame: no wait for a quarter second of it (Isaac: "Don't add any extra delays").
+        val g = vad?.takeIf { elevenKey.isNotEmpty() }?.let { v -> SpeechGate(minSpeechFrames = 1) { v.probability(it) } }
         val split = vad?.takeIf { g == null }?.let { v -> PauseSplitter { v.probability(it) } }
         splitter = split
         gate = g
@@ -996,6 +1006,7 @@ class WhisperAccessibilityService : AccessibilityService() {
                 prefs().getBoolean("verbatim", false), elevenListener(take))
         }
         eleven = el
+        draft = ""; draftOk = true
         piecesSent = 0; piecesTyped = 0; pieceAnswers.clear(); liveStopped = false; lastPiece = null
         // Cloud takes compress while recording and open the upload connection now, so the text
         // comes back sooner after the stop. Yiddish takes go to the PC as WAV.
@@ -1015,11 +1026,18 @@ class WhisperAccessibilityService : AccessibilityService() {
         // Only this recording's microphone and buffers, so a quick stop and start never mixes two recordings.
         thread {
             val buf = ByteArray(bufSize)
+            // Debug builds only: a 16 kHz PCM file at files/fake-mic.pcm stands in for what the
+            // microphone hears, at the microphone's pace, so emulator tests can dictate real speech.
+            val fakeMic = if (BuildConfig.DEBUG) File(filesDir, "fake-mic.pcm").takeIf { it.exists() }?.inputStream() else null
             while (state == State.RECORDING && audioRecord === rec) {
                 val n = rec.read(buf, 0, buf.size)
+                if (n > 0 && fakeMic != null) {
+                    val got = fakeMic.read(buf, 0, n).coerceAtLeast(0)
+                    java.util.Arrays.fill(buf, got, n, 0.toByte())
+                }
                 if (n > 0) {
                     if (g != null) {
-                        for (e in g.feed(buf, n)) el?.handle(e)
+                        el?.handle(g.feed(buf, n))
                     } else if (split != null) {
                         for (piece in split.feed(buf, n)) handler.post { sendPiece(take, piece) }
                     } else {
@@ -1055,7 +1073,7 @@ class WhisperAccessibilityService : AccessibilityService() {
             gate = null
             pcmStream = null
             val el = eleven
-            g.finish().forEach { el?.handle(it) }
+            el?.handle(g.finish())
             // The button stays busy until the last words come back (elevenListener's onDone).
             el?.finish()
             return
@@ -1172,8 +1190,15 @@ class WhisperAccessibilityService : AccessibilityService() {
                         else HistoryStore.add(ctx, text, ElevenLabsLive.HISTORY_MODEL)
                     } catch (e: Exception) { Log.w(TAG, "Couldn't save to history", e) }
                 }
-                injectText(text)
+                val typedOver = typeDraft(text, final = true)
+                if (!typedOver) injectText(text)
+                draft = ""
+                draftOk = true
             }
+        }
+
+        override fun onPartial(text: String) {
+            handler.post { if (take == liveTake) typeDraft(text, final = false) }
         }
 
         override fun onFailure(message: String, pcm: ByteArray, fatal: Boolean) {
@@ -1211,6 +1236,31 @@ class WhisperAccessibilityService : AccessibilityService() {
                 setAppearance(COLOR_IDLE)
             }
         }
+    }
+
+    /**
+     * Isaac (2026-12-01): "It's not instantly live." Words are typed as ElevenLabs hears them and
+     * fixed in place as it changes its mind: only the part that changed is deleted and retyped.
+     * Works where the app types like a keyboard (Android 13 and later); elsewhere the words come at
+     * each pause. Returns false when it couldn't type, so the caller types the final words the usual way.
+     */
+    private fun typeDraft(text: String, final: Boolean): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < 33 || !draftOk) return false
+        val c = inputMethod?.currentInputConnection ?: return false
+        val before = c.getSurroundingText(maxOf(draft.length, 1), 0, 0)?.let { s ->
+            s.text.subSequence(0, s.selectionStart.coerceIn(0, s.text.length)).toString()
+        } ?: return false
+        if (draft.isNotEmpty() && !before.endsWith(draft)) { draftOk = false; return false }
+        val space = if (draft.isNotEmpty()) draft.startsWith(" ")
+                    else before.isNotEmpty() && !before.last().isWhitespace()
+        val target = (if (space) " " else "") + text
+        var same = 0
+        while (same < draft.length && same < target.length && draft[same] == target[same]) same++
+        if (draft.length > same) c.deleteSurroundingText(draft.length - same, 0)
+        if (target.length > same) c.commitText(target.substring(same), 1, null)
+        draft = if (final) "" else target
+        if (final) Analytics.track("text_inserted", mapOf("method" to "keyboard_live"))
+        return true
     }
 
     private fun finishLive() {

@@ -22,7 +22,10 @@ class ElevenLabsLiveTest {
         val failures = ArrayList<String>()
         var sentAny = false
         val done = CountDownLatch(1)
-        override fun onText(text: String, pcm: ByteArray) { synchronized(texts) { texts.add(text) }; println("TEXT: $text (${pcm.size / 32} ms)") }
+        val started = System.currentTimeMillis()
+        private fun at() = "%5.1f s".format((System.currentTimeMillis() - started) / 1000.0)
+        override fun onText(text: String, pcm: ByteArray) { synchronized(texts) { texts.add(text) }; println("${at()} TEXT: $text (${pcm.size / 32} ms)") }
+        override fun onPartial(text: String) { println("${at()} PARTIAL: $text") }
         override fun onFailure(message: String, pcm: ByteArray, fatal: Boolean) { failures.add(message); println("FAIL ($fatal): $message") }
         override fun onDone(sentAny: Boolean) { this.sentAny = sentAny; done.countDown() }
     }
@@ -30,7 +33,7 @@ class ElevenLabsLiveTest {
     private fun stream(key: String, pcm: ByteArray): Recorder {
         ElevenLabsLive.base64 = { java.util.Base64.getEncoder().encodeToString(it) }
         val vad = SileroVad(SileroVad.Weights(File("../models/silero-vad-v6.bin").readBytes()))
-        val gate = SpeechGate { vad.probability(it) }
+        val gate = SpeechGate(minSpeechFrames = 1) { vad.probability(it) }
         val r = Recorder()
         val live = ElevenLabsLive(key, "en", verbatim = true, listener = r)
         val chunk = 3200
@@ -39,11 +42,11 @@ class ElevenLabsLiveTest {
         while (i < pcm.size) {
             val n = minOf(chunk, pcm.size - i)
             val events = gate.feed(pcm.copyOfRange(i, i + n), n)
-            events.forEach { live.handle(it); if (it is SpeechGate.Audio) sentBytes += it.pcm.size }
+            live.handle(events); events.forEach { if (it is SpeechGate.Audio) sentBytes += it.pcm.size }
             i += n
             Thread.sleep(100)
         }
-        gate.finish().forEach { live.handle(it); if (it is SpeechGate.Audio) sentBytes += it.pcm.size }
+        gate.finish().let { ev -> live.handle(ev); ev.forEach { if (it is SpeechGate.Audio) sentBytes += it.pcm.size } }
         live.finish()
         assertTrue("no answer", r.done.await(90, TimeUnit.SECONDS))
         println("Sent ${sentBytes / 32} ms of ${pcm.size / 32} ms")

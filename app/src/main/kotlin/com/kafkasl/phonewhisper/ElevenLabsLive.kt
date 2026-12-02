@@ -32,6 +32,12 @@ class ElevenLabsLive(
     interface Listener {
         /** The words for one stretch of speech, and its audio (for History). */
         fun onText(text: String, pcm: ByteArray)
+        /**
+         * ElevenLabs' guess at the whole stretch being spoken so far, passed on the moment it comes;
+         * later guesses and the final [onText] may change it. ElevenLabs answers in order, so a guess
+         * is always for the stretch after the last [onText].
+         */
+        fun onPartial(text: String)
         /** Audio that couldn't be written. [fatal]: nothing more will work this take (a bad key, no credits). */
         fun onFailure(message: String, pcm: ByteArray, fatal: Boolean)
         /** After [finish] once every stretch is answered or failed, or right after a [fatal] failure. [sentAny]: any speech was sent. */
@@ -42,8 +48,6 @@ class ElevenLabsLive(
         const val MODEL = "scribe_v3_live"
         /** How it's named in History. */
         const val HISTORY_MODEL = "elevenlabs/scribe-v3-live"
-        /** 100 ms: ElevenLabs suggests chunks of 0.1 to 1 second. */
-        private const val CHUNK_BYTES = 3200
         /**
          * ElevenLabs closes a connection after 15 seconds without a message and needs audio to keep
          * it, so during a long pause 10 ms of digital silence goes out every 10 seconds (0.1% of the
@@ -85,25 +89,29 @@ class ElevenLabsLive(
         timer.scheduleWithFixedDelay({ keepAlive() }, 1, 1, TimeUnit.SECONDS)
     }
 
-    /** One event from [SpeechGate]. */
+    /**
+     * What [SpeechGate] let through from one microphone read, sent at once (Isaac, 2026-12-01: "Don't
+     * add any extra delays"). ElevenLabs suggests chunks of 0.1 to 1 second; a read is shorter, which
+     * it allows ("smaller chunks result in lower latency but more overhead").
+     */
     @Synchronized
-    fun handle(e: SpeechGate.Event) {
+    fun handle(events: List<SpeechGate.Event>) {
         if (over || finishing) return
-        when (e) {
+        for (e in events) when (e) {
             is SpeechGate.Audio -> {
                 if (ws == null) connect()
                 sentAny = true
                 buf.write(e.pcm)
                 segment.write(e.pcm)
-                if (buf.size() >= CHUNK_BYTES) send(buf.toByteArray(), false)
             }
             SpeechGate.Commit -> {
-                if (ws == null) return
+                if (ws == null) continue
                 send(if (buf.size() > 0) buf.toByteArray() else KEEPALIVE, true)
                 waiting.addLast(segment.toByteArray())
                 segment.reset()
             }
         }
+        if (buf.size() > 0 && ws != null) send(buf.toByteArray(), false)
     }
 
     /** The recording stopped (after its last events): waits for the last words, then [Listener.onDone]. */
@@ -188,7 +196,11 @@ class ElevenLabsLive(
                     if (words.isNotEmpty()) listener.onText(words, audio)
                     if (finishing && waiting.isEmpty()) end()
                 }
-                "session_started", "partial_transcript", "warning" -> Unit
+                "partial_transcript" -> {
+                    val words = msg.optString("text").trim()
+                    if (words.isNotEmpty()) listener.onPartial(words)
+                }
+                "session_started", "warning" -> Unit
                 else -> if (msg.has("error") || type.endsWith("error")) {
                     val fatal = type in setOf("auth_error", "quota_exceeded", "unaccepted_terms")
                     val message = when (type) {
