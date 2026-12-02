@@ -56,8 +56,9 @@ class WhisperAccessibilityService : AccessibilityService() {
         private const val HIDE_TARGET_BOTTOM_DP = 80
         /**
          * The X that cancels a recording (Isaac, 2026-12-01): light red, as see-through as the idle
-         * mic and the same size, below the mic (above it near the bottom of the screen), with a
-         * gap wider than the mic itself so it isn't pressed by mistake.
+         * mic and the same size, level with the mic on its screen-middle side (Isaac, same day:
+         * "the same height as the mic ... to the side"; it was below), with a gap wider than the
+         * mic itself so it isn't pressed by mistake.
          */
         private const val COLOR_CANCEL = 0x77F87171.toInt()
         private const val CANCEL_GAP_DP = 64
@@ -118,8 +119,7 @@ class WhisperAccessibilityService : AccessibilityService() {
     // "Live transcription" (PREF_LIVE): each piece is sent at a pause and typed in order.
     /** Cuts the take at pauses; null when the setting is off and for Yiddish takes. */
     private var splitter: PauseSplitter? = null
-    /** With an ElevenLabs key: lets only speech through to [eleven], marking each pause. Null otherwise. */
-    private var gate: SpeechGate? = null
+    /** With an ElevenLabs key: the take streaming to ElevenLabs Live. Null otherwise. */
     private var eleven: ElevenLabsLive? = null
     /** An ElevenLabs take failed and said so, so its end shows no other message. */
     private var elevenFailed = false
@@ -722,7 +722,7 @@ class WhisperAccessibilityService : AccessibilityService() {
             button?.setImageResource(if (state == State.RETRY) R.drawable.ic_retry else R.drawable.ic_mic)
             applyKeepScreenOn()
             // Not with "Live transcription": pieces already typed can't be taken back (Isaac, 2026-12-01).
-            showCancel(state == State.RECORDING && splitter == null && gate == null)
+            showCancel(state == State.RECORDING && splitter == null && eleven == null)
         }
         // Every state change goes through here; once back to idle, hide again if the keyboard closed.
         scheduleVisibilityUpdate()
@@ -761,12 +761,10 @@ class WhisperAccessibilityService : AccessibilityService() {
         val mic = layoutParams ?: return
         val ringSize = (RING_DP * dp).toInt()
         val step = ringSize + (CANCEL_GAP_DP * dp).toInt()
-        p.x = mic.x
-        // The buttons' area starts under the status bar and ends above the navigation bar, so the
-        // full screen height would put the X under the mic and off the bottom.
-        val area = android.graphics.Rect().also { view.getWindowVisibleDisplayFrame(it) }
-        val bottom = if (area.height() > 0) area.height() else screenH
-        p.y = if (mic.y + step + ringSize <= bottom) mic.y + step else maxOf(0, mic.y - step)
+        p.y = mic.y
+        // Toward the middle of the screen: left of a mic on the right half, right of one on the left.
+        p.x = if (mic.x + ringSize / 2 > screenW / 2) maxOf(0, mic.x - step)
+              else minOf(screenW - ringSize, mic.x + step)
         try {
             (getSystemService(WINDOW_SERVICE) as WindowManager).updateViewLayout(view, p)
         } catch (e: Exception) {
@@ -990,31 +988,29 @@ class WhisperAccessibilityService : AccessibilityService() {
         pcmStream = out
         // "Live transcription": pieces are cut at pauses and compressed as they're sent. Without the
         // speech detector's download, the take records the usual way.
-        val vad = if (!yiddish && prefs().getBoolean(PREF_LIVE, false)) SileroVad.weights(this)?.let { SileroVad(it) } else null
-        // With the person's own ElevenLabs key, the speech streams to Scribe v3 Live (Isaac, 2026-12-01);
-        // otherwise pieces go through OpenRouter at each pause.
+        val live = !yiddish && prefs().getBoolean(PREF_LIVE, false)
+        // With the person's own ElevenLabs key, the take streams to Scribe v3 Live with ElevenLabs'
+        // defaults (Isaac, 2026-12-01); otherwise pieces go through OpenRouter at each pause.
         val elevenKey = prefs().getString(PREF_ELEVENLABS_KEY, "")?.trim().orEmpty()
         val take = ++liveTake
-        // Speech goes out from its first frame: no wait for a quarter second of it (Isaac: "Don't add any extra delays").
-        val g = vad?.takeIf { elevenKey.isNotEmpty() }?.let { v -> SpeechGate(minSpeechFrames = 1) { v.probability(it) } }
-        val split = vad?.takeIf { g == null }?.let { v -> PauseSplitter { v.probability(it) } }
-        splitter = split
-        gate = g
-        elevenFailed = false
-        val el = g?.let {
+        val el = if (live && elevenKey.isNotEmpty()) {
             ElevenLabsLive(elevenKey, ElevenLabsLive.languageCode(prefs().getString("language", "auto") ?: "auto"),
-                prefs().getBoolean("verbatim", false), elevenListener(take))
-        }
+                prefs().getBoolean("verbatim", false), elevenListener(take)).also { it.start() }
+        } else null
+        val vad = if (live && el == null) SileroVad.weights(this)?.let { SileroVad(it) } else null
+        val split = vad?.let { v -> PauseSplitter { v.probability(it) } }
+        splitter = split
+        elevenFailed = false
         eleven = el
         draft = ""; draftOk = true
         piecesSent = 0; piecesTyped = 0; pieceAnswers.clear(); liveStopped = false; lastPiece = null
         // Cloud takes compress while recording and open the upload connection now, so the text
         // comes back sooner after the stop. Yiddish takes go to the PC as WAV.
-        val opus = if (yiddish || split != null || g != null) null else OggOpus.Stream.start()
+        val opus = if (yiddish || split != null || el != null) null else OggOpus.Stream.start()
         opusStream = opus
-        if (!yiddish && g == null) CloudTranscription.warm(this)
-        Analytics.track("recording_started", mapOf("via" to via, "live" to (split != null || g != null),
-            "engine" to if (g != null) "elevenlabs" else "openrouter"))
+        if (!yiddish && el == null) CloudTranscription.warm(this)
+        Analytics.track("recording_started", mapOf("via" to via, "live" to (split != null || el != null),
+            "engine" to if (el != null) "elevenlabs" else "openrouter"))
         yiddishTake = yiddish
         state = State.RECORDING
         setBusy(false)
@@ -1036,8 +1032,8 @@ class WhisperAccessibilityService : AccessibilityService() {
                     java.util.Arrays.fill(buf, got, n, 0.toByte())
                 }
                 if (n > 0) {
-                    if (g != null) {
-                        el?.handle(g.feed(buf, n))
+                    if (el != null) {
+                        el.audio(buf, n)
                     } else if (split != null) {
                         for (piece in split.feed(buf, n)) handler.post { sendPiece(take, piece) }
                     } else {
@@ -1068,14 +1064,11 @@ class WhisperAccessibilityService : AccessibilityService() {
         audioRecord?.release()
         audioRecord = null
 
-        val g = gate
-        if (g != null) {
-            gate = null
+        val el = eleven
+        if (el != null) {
             pcmStream = null
-            val el = eleven
-            el?.handle(g.finish())
             // The button stays busy until the last words come back (elevenListener's onDone).
-            el?.finish()
+            el.finish()
             return
         }
 
@@ -1110,7 +1103,6 @@ class WhisperAccessibilityService : AccessibilityService() {
         // Pieces already typed stay; pieces still on their way are not typed.
         liveTake++
         splitter = null
-        gate = null
         eleven?.cancel()
         eleven = null
         liveStopped = false
@@ -1216,7 +1208,7 @@ class WhisperAccessibilityService : AccessibilityService() {
             }
         }
 
-        override fun onDone(sentAny: Boolean) {
+        override fun onDone(anyWords: Boolean) {
             handler.post {
                 if (take != liveTake) return@post
                 eleven = null
@@ -1225,12 +1217,11 @@ class WhisperAccessibilityService : AccessibilityService() {
                     try { audioRecord?.stop() } catch (_: Exception) {}
                     audioRecord?.release()
                     audioRecord = null
-                    gate = null
                     pcmStream = null
                     stopPulse()
                     buzz()
                 }
-                if (!sentAny && !elevenFailed) { reset("No speech heard. Nothing was sent."); return@post }
+                if (!anyWords && !elevenFailed) { reset("No speech heard."); return@post }
                 state = State.IDLE
                 setBusy(false)
                 setAppearance(COLOR_IDLE)

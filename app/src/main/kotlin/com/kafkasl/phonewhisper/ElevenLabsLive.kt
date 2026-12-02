@@ -15,13 +15,15 @@ import java.util.concurrent.TimeUnit
 
 /**
  * "Live transcription" with the person's own ElevenLabs key (Isaac, 2026-12-01): one recording
- * streamed to Scribe v3 Live, which writes each stretch of speech while the person keeps talking.
- * Only what [SpeechGate] lets through is sent, so silence is never sent (ElevenLabs bills every
- * second sent, silence included), and each pause is a manual commit. ElevenLabs keeps the earlier
- * words as context within a connection, so its text is typed as it comes.
+ * streamed to Scribe v3 Live, with ElevenLabs' own defaults (Isaac: "I want to kind of use
+ * ElevenLabs defaults"). Everything the microphone hears is sent as it's read, silence included,
+ * and ElevenLabs' own pause detection (`commit_strategy=vad`, its default settings) decides when a
+ * stretch of speech is done. Its guesses ([Listener.onPartial]) and final words ([Listener.onText])
+ * are passed on the moment they come. ElevenLabs keeps the earlier words as context within a
+ * connection. Silence is billed ($0.22/hour); skipping it is only for the OpenRouter pieces
+ * (PauseSplitter), which aren't live.
  *
- * The connection opens at the first speech, so a take with no speech never connects. Listener
- * calls come on OkHttp's threads.
+ * Listener calls come on OkHttp's threads.
  */
 class ElevenLabsLive(
     private val apiKey: String,
@@ -30,7 +32,7 @@ class ElevenLabsLive(
     private val listener: Listener,
 ) {
     interface Listener {
-        /** The words for one stretch of speech, and its audio (for History). */
+        /** The final words for one stretch of speech, and the audio since the last final words (for History). */
         fun onText(text: String, pcm: ByteArray)
         /**
          * ElevenLabs' guess at the whole stretch being spoken so far, passed on the moment it comes;
@@ -38,23 +40,16 @@ class ElevenLabsLive(
          * is always for the stretch after the last [onText].
          */
         fun onPartial(text: String)
-        /** Audio that couldn't be written. [fatal]: nothing more will work this take (a bad key, no credits). */
+        /** Audio that couldn't be written; the take then ends. [fatal]: a bad key or no credits, so later takes will fail too. */
         fun onFailure(message: String, pcm: ByteArray, fatal: Boolean)
-        /** After [finish] once every stretch is answered or failed, or right after a [fatal] failure. [sentAny]: any speech was sent. */
-        fun onDone(sentAny: Boolean)
+        /** After [finish] once the last words are in, or right after a failure. [anyWords]: any words came. */
+        fun onDone(anyWords: Boolean)
     }
 
     companion object {
         const val MODEL = "scribe_v3_live"
         /** How it's named in History. */
         const val HISTORY_MODEL = "elevenlabs/scribe-v3-live"
-        /**
-         * ElevenLabs closes a connection after 15 seconds without a message and needs audio to keep
-         * it, so during a long pause 10 ms of digital silence goes out every 10 seconds (0.1% of the
-         * pause is billed), keeping the earlier words as context.
-         */
-        private const val KEEPALIVE_MS = 10_000L
-        private val KEEPALIVE = ByteArray(320)
         /** After the stop, the same wait the app gives a normal upload's answer (TranscriberClient's read timeout). */
         private const val ANSWER_WAIT_S = 70L
 
@@ -74,55 +69,52 @@ class ElevenLabsLive(
     }
 
     private var ws: WebSocket? = null
-    private val buf = ByteArrayOutputStream()
-    /** Audio since the last commit, kept for History. */
+    /** Audio since the last final words, kept for History. */
     private val segment = ByteArrayOutputStream()
-    /** Audio of each commit not answered yet, oldest first. */
-    private val waiting = ArrayDeque<ByteArray>()
-    private var lastSend = 0L
-    private var sentAny = false
+    /** A guess came after the last final words: speech that ElevenLabs hasn't finished. */
+    private var unfinished = false
+    private var anyWords = false
     private var finishing = false
     private var over = false
     private val timer: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
 
-    init {
-        timer.scheduleWithFixedDelay({ keepAlive() }, 1, 1, TimeUnit.SECONDS)
+    /** Opens the connection; call when the recording starts, so it's ready by the first word. */
+    @Synchronized
+    fun start() {
+        if (over || ws != null) return
+        val url = StringBuilder("wss://api.elevenlabs.io/v1/speech-to-text/realtime")
+            .append("?model_id=").append(MODEL)
+            .append("&audio_format=pcm_16000&commit_strategy=vad")
+            .append("&no_verbatim=").append(!verbatim)
+        language?.let { url.append("&language_code=").append(URLEncoder.encode(it, "UTF-8")) }
+        val request = Request.Builder().url(url.toString()).header("xi-api-key", apiKey).build()
+        // Audio sent before the connection opens waits in OkHttp's queue.
+        ws = client.newWebSocket(request, Socket())
+    }
+
+    /** One microphone read, sent at once (Isaac: "Don't add any extra delays"). */
+    @Synchronized
+    fun audio(pcm: ByteArray, length: Int) {
+        if (over || finishing || length <= 0) return
+        if (ws == null) start()
+        segment.write(pcm, 0, length)
+        send(pcm.copyOf(length), false)
     }
 
     /**
-     * What [SpeechGate] let through from one microphone read, sent at once (Isaac, 2026-12-01: "Don't
-     * add any extra delays"). ElevenLabs suggests chunks of 0.1 to 1 second; a read is shorter, which
-     * it allows ("smaller chunks result in lower latency but more overhead").
+     * The recording stopped. Speech ElevenLabs hasn't finished is committed, and its final words
+     * awaited; then [Listener.onDone].
      */
-    @Synchronized
-    fun handle(events: List<SpeechGate.Event>) {
-        if (over || finishing) return
-        for (e in events) when (e) {
-            is SpeechGate.Audio -> {
-                if (ws == null) connect()
-                sentAny = true
-                buf.write(e.pcm)
-                segment.write(e.pcm)
-            }
-            SpeechGate.Commit -> {
-                if (ws == null) continue
-                send(if (buf.size() > 0) buf.toByteArray() else KEEPALIVE, true)
-                waiting.addLast(segment.toByteArray())
-                segment.reset()
-            }
-        }
-        if (buf.size() > 0 && ws != null) send(buf.toByteArray(), false)
-    }
-
-    /** The recording stopped (after its last events): waits for the last words, then [Listener.onDone]. */
     @Synchronized
     fun finish() {
         if (over || finishing) return
         finishing = true
-        if (ws == null || waiting.isEmpty()) { end(); return }
+        if (ws == null || !unfinished) { end(); return }
+        // 10 ms of silence carries the commit.
+        send(ByteArray(320), true)
         timer.schedule({
             synchronized(this) {
-                if (!over) failWaiting("ElevenLabs took too long to answer.", fatal = false)
+                if (!over) fail("ElevenLabs took too long to answer.", fatal = false)
                 end()
             }
         }, ANSWER_WAIT_S, TimeUnit.SECONDS)
@@ -137,17 +129,6 @@ class ElevenLabsLive(
         timer.shutdownNow()
     }
 
-    private fun connect() {
-        val url = StringBuilder("wss://api.elevenlabs.io/v1/speech-to-text/realtime")
-            .append("?model_id=").append(MODEL)
-            .append("&audio_format=pcm_16000&commit_strategy=manual")
-            .append("&no_verbatim=").append(!verbatim)
-        language?.let { url.append("&language_code=").append(URLEncoder.encode(it, "UTF-8")) }
-        val request = Request.Builder().url(url.toString()).header("xi-api-key", apiKey).build()
-        // Messages sent before the connection opens wait in OkHttp's queue.
-        ws = client.newWebSocket(request, Socket())
-    }
-
     private fun send(pcm: ByteArray, commit: Boolean) {
         val json = JSONObject()
             .put("message_type", "input_audio_chunk")
@@ -155,25 +136,14 @@ class ElevenLabsLive(
             .put("commit", commit)
             .put("sample_rate", 16000)
         ws?.send(json.toString())
-        buf.reset()
-        lastSend = System.currentTimeMillis()
     }
 
-    @Synchronized
-    private fun keepAlive() {
-        if (over || ws == null) return
-        if (System.currentTimeMillis() - lastSend >= KEEPALIVE_MS) send(KEEPALIVE, false)
-    }
-
-    /** Reports every unanswered stretch, plus the one being spoken, as failed. */
-    private fun failWaiting(message: String, fatal: Boolean) {
-        val audio = ByteArrayOutputStream()
-        waiting.forEach { audio.write(it) }
-        waiting.clear()
-        audio.write(segment.toByteArray())
+    /** Reports the audio of the unfinished stretch as failed. */
+    private fun fail(message: String, fatal: Boolean) {
+        val audio = segment.toByteArray()
         segment.reset()
-        buf.reset()
-        if (audio.size() > 0 || fatal) listener.onFailure(message, audio.toByteArray(), fatal)
+        unfinished = false
+        if (audio.isNotEmpty() || fatal) listener.onFailure(message, audio, fatal)
     }
 
     private fun end() {
@@ -182,7 +152,7 @@ class ElevenLabsLive(
         ws?.close(1000, null)
         ws = null
         timer.shutdownNow()
-        listener.onDone(sentAny)
+        listener.onDone(anyWords)
     }
 
     private inner class Socket : WebSocketListener() {
@@ -191,14 +161,16 @@ class ElevenLabsLive(
             val msg = try { JSONObject(text) } catch (e: Exception) { return@synchronized }
             when (val type = msg.optString("message_type")) {
                 "committed_transcript" -> {
-                    val audio = waiting.removeFirstOrNull() ?: ByteArray(0)
                     val words = msg.optString("text").trim()
-                    if (words.isNotEmpty()) listener.onText(words, audio)
-                    if (finishing && waiting.isEmpty()) end()
+                    val audio = segment.toByteArray()
+                    segment.reset()
+                    unfinished = false
+                    if (words.isNotEmpty()) { anyWords = true; listener.onText(words, audio) }
+                    if (finishing) end()
                 }
                 "partial_transcript" -> {
                     val words = msg.optString("text").trim()
-                    if (words.isNotEmpty()) listener.onPartial(words)
+                    if (words.isNotEmpty()) { unfinished = true; listener.onPartial(words) }
                 }
                 "session_started", "warning" -> Unit
                 else -> if (msg.has("error") || type.endsWith("error")) {
@@ -233,14 +205,11 @@ class ElevenLabsLive(
         } }
     }
 
-    /**
-     * The connection is gone. What wasn't answered is reported; unless [fatal], the next speech
-     * opens a new connection (without the earlier words as context).
-     */
+    /** The connection is gone: the unfinished stretch is reported, and the take ends (the recording stops). */
     private fun lost(message: String, fatal: Boolean) {
         ws?.cancel()
         ws = null
-        failWaiting(message, fatal)
-        if (fatal || finishing) end()
+        fail(message, fatal)
+        end()
     }
 }

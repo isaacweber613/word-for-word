@@ -57,7 +57,7 @@ class PauseSplitter(speech: (FloatArray) -> Float) {
         }
     }
 
-    private val gate = SpeechGate(speech = speech)
+    private val gate = SpeechGate(speech)
     private val piece = java.io.ByteArrayOutputStream()
 
     /** Adds [length] bytes of [pcm]; returns the pieces a pause just finished, in order (often none). */
