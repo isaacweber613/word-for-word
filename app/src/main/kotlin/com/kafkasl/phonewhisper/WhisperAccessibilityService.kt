@@ -912,7 +912,9 @@ class WhisperAccessibilityService : AccessibilityService() {
         if (state != State.RETRY) return
         failedPcm = null
         keptEntry = null
-        reset("Recording discarded")
+        reset(null)
+        // Isaac (2026-12-03): the 2.5 s "Recording discarded" was annoying; show it for half a second.
+        showFeedback("Recording discarded", 500)
     }
 
     /** Play build only (see [YiddishServer.needsConsent]): shown before the microphone opens for the first Yiddish take. */
@@ -1115,7 +1117,9 @@ class WhisperAccessibilityService : AccessibilityService() {
         stopPulse()
         buzz()
         Analytics.track("recording_canceled")
-        reset("Recording discarded")
+        reset(null)
+        // Isaac (2026-12-03): the 2.5 s "Recording discarded" was annoying; show it for half a second.
+        showFeedback("Recording discarded", 500)
     }
 
     /** Sends one piece of a "Live transcription" take. Main thread. */
@@ -1408,8 +1412,8 @@ class WhisperAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun reset(msg: String) {
-        toast(msg)
+    private fun reset(msg: String?) {
+        if (msg != null) toast(msg)
         state = State.IDLE
         setBusy(false)
         setAppearance(COLOR_IDLE)
