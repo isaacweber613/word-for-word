@@ -74,3 +74,18 @@ phones. Every release passes an automated test that times how long text takes to
 stop, and fails if it got slower. The subscription was tested end to end with a license tester,
 including confirmation by our server. The problems found during testing were fixed in the releases
 listed above.
+
+## As filled in Play Console, 2026-12-07 (not sent; Isaac wants to see it first)
+
+Each box allows 300 characters. Numbers: PostHog, Play build, no debug builds or emulators, 11-23 to
+12-07: 1,754 dictations from the 9 phones that kept usage stats on (64 phones turned them off).
+
+1. Recruiting: We asked friends, family and people in our community who type a lot on their phones. We sent them the testers' Google Group link and the opt-in link directly on WhatsApp. We did not use a paid testing provider.
+2. How easy: Neither difficult or easy.
+3. Engagement: Testers dictated into other apps (messages, email, notes) as in daily life, and used history, free minutes and the subscription. Most turned off our anonymous usage stats; those who kept them on dictated 1,754 times in 14 days. Use matched real users: short dictations through the day.
+4. Feedback: Collected in WhatsApp chats with each tester. Main issue: after joining the Google Group and opting in, several testers couldn't find the app on Google Play until they cleared the Play Store app's cache; we walked each one through it. Other feedback was about speed, which we improved.
+5. Audience: Adults who type a lot on their phones and would rather speak: people writing messages, emails and notes on the go, people who find typing on a small screen slow or hard, and people who dictate in more than one language. Not aimed at children.
+6. Value: Dictate into any text box without changing keyboards: tap the floating mic button, speak, tap again, and the words appear at the cursor in the app you're using. Pick the language and speech model. Free minutes every month, a subscription for more. Recordings that fail stay in History.
+7. Installs in first year: 0 - 10K (other choices: 10K - 100K, 100K - 1M, 1M+, I don't know).
+8. Changes: Faster results: audio is compressed while recording (12 times smaller uploads). The mic button remembers its spot in each app. Recordings that fail to transcribe stay in History to replay or share. Shorter, clearer error messages. Purchases retry if not confirmed right away.
+9. Ready: We ran the closed test with 12 or more testers for 14 days on real phones and fixed what they found. Every release passes an automated test that fails if text appears slower after speaking. The subscription was tested end to end with a license tester.
