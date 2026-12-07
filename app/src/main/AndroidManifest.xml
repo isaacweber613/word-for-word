@@ -5,6 +5,8 @@
     <!-- A short buzz when the keyboard shortcut starts or stops recording. -->
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- The timer and progress while shared files are transcribed behind other apps (ShareNotice.kt). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- App names for "Only with the keyboard open in" (Mic button page) (Android 11+ hides other apps' names otherwise). -->
     <queries>
@@ -53,14 +55,19 @@
             android:exported="false"
             android:parentActivityName=".MainActivity" />
 
-        <!-- Share an audio or video file to Word for Word to transcribe it (ShareActivity.kt). -->
+        <!-- Share audio or video files to Word for Word to transcribe them (ShareActivity.kt). Its own
+             task, so it can go behind the app it was shared from while it works. Not excluded from
+             Recents: Android removes a hidden task that is, and the work with it (2026-12-06). -->
         <activity
             android:name=".ShareActivity"
             android:exported="true"
             android:theme="@style/Theme.PhoneWhisper.Share"
+            android:launchMode="singleTask"
+            android:taskAffinity=""
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="audio/*" />
                 <data android:mimeType="application/ogg" />

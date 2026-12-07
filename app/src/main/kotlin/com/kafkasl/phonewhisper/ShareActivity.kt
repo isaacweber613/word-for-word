@@ -1,20 +1,27 @@
 package com.kafkasl.phonewhisper
 
+import android.Manifest
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.IntentCompat
+import androidx.lifecycle.Lifecycle
 import java.io.File
 import java.io.RandomAccessFile
 import kotlin.concurrent.thread
@@ -27,62 +34,135 @@ import kotlin.concurrent.thread
  * voice in a shared file is often someone else's. A long file is sent in pieces of about 5
  * minutes, one after another (see [AudioSplitter]). Isaac (2026-11-17): a shared video works the
  * same way; only its sound is read.
+ *
+ * Isaac (2026-12-06): several files can be shared at once; they are transcribed in order and each
+ * file starts a new paragraph. The screen goes behind the app he came from while it works, and
+ * [ShareNotice] shows a timer counting up, how far along it is, and Stop. That needs notifications
+ * on and the accessibility service running (it keeps the app's process awake; a plain background
+ * app can be frozen). Otherwise the progress box stays up, now with the timer.
  */
 class ShareActivity : AppCompatActivity() {
     private var dialog: android.app.Dialog? = null
     /** The label of the progress dialog while it is showing. */
     private var progress: TextView? = null
-    /** The whole file as 16 kHz mono PCM, kept in the app's cache until this screen closes. */
+    /** The shared files, in the order they were picked; [fileIndex] is the one being transcribed. */
+    private val files = ArrayList<Uri>()
+    private var fileIndex = 0
+    /** The text of each finished file, and how many files had no readable sound. */
+    private val finished = mutableListOf<String>()
+    private var skipped = 0
+    /** The current file as 16 kHz mono PCM, kept in the app's cache until it's done. */
     @Volatile private var pcm: File? = null
     /** How many bytes of [pcm] are transcribed, and the text of those pieces. */
     private var done = 0L
     private val texts = mutableListOf<String>()
-    /** The rest of the file goes to the Yiddish model. Turns off if the PC is off. */
+    /** How many bytes of [pcm] are typed out, counting what the Yiddish model reports mid-piece. */
+    private var at = 0L
+    /** The rest of the files go to the Yiddish model. Turns off if the PC is off. */
     @Volatile private var yiddish = false
     private var model = ""
     /** Shown with the result, for example that the Yiddish model was off. */
     @Volatile private var notice: String? = null
+    /** When transcribing started (0 before): wall clock for the notification, uptime for the box. */
+    private var startedAt = 0L
+    private var startedUptime = 0L
+    private var notified: String? = null
+    /** False while a question or failure waits for an answer, so the notification isn't brought back. */
+    private var working = false
+    private val ticker = Handler(Looper.getMainLooper())
+    private val tick = object : Runnable {
+        override fun run() { refresh(); ticker.postDelayed(this, 1000) }
+    }
+    private val askNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { start() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val uri = if (intent?.action == Intent.ACTION_SEND)
-            IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java) else null
-        if (uri == null) { fail(NOT_AUDIO); return }
+        val uris = shared(intent)
+        // Opened from an old notification after the app restarted, or brought back after Android closed it.
+        if (uris == null || savedInstanceState != null) { finish(); return }
+        if (uris.isEmpty()) { fail(NOT_AUDIO); return }
+        files += uris
         if (YiddishServer.enabled(prefs())) {
             show(AlertDialog.Builder(this)
-                .setMessage("Is this recording in Yiddish?")
+                .setMessage(if (files.size > 1) "Are these recordings in Yiddish?" else "Is this recording in Yiddish?")
                 .setPositiveButton("Yiddish") { _, _ ->
-                    if (YiddishServer.needsConsent(prefs())) askYiddishConsent(uri) else decode(uri, yiddish = true)
+                    if (YiddishServer.needsConsent(prefs())) askYiddishConsent() else begin(yiddish = true)
                 }
-                .setNegativeButton("Not Yiddish") { _, _ -> decode(uri, yiddish = false) })
+                .setNegativeButton("Not Yiddish") { _, _ -> begin(yiddish = false) })
         } else {
-            decode(uri, yiddish = false)
+            begin(yiddish = false)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        when (intent.action) {
+            ACTION_STOP -> stop()
+            // More files shared while these are going: they join the end of the list.
+            Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> { files += shared(intent).orEmpty(); refresh() }
+            // The notification was tapped: show the progress again if it was hidden.
+            else -> if (startedAt > 0 && dialog?.isShowing != true) showProgress()
         }
     }
 
     override fun onDestroy() {
+        ticker.removeCallbacks(tick)
         // The subscribe sheet acts when it's dismissed; closing the screen shouldn't trigger that.
         dialog?.setOnDismissListener(null)
         dialog?.dismiss()
         pcm?.delete()
+        ShareNotice.cancelProgress(this)
         super.onDestroy()
     }
 
+    private fun shared(intent: Intent?): List<Uri>? = when (intent?.action) {
+        Intent.ACTION_SEND -> listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
+        Intent.ACTION_SEND_MULTIPLE ->
+            IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty().filterNotNull()
+        else -> null
+    }
+
     /** Play build only (see [YiddishServer.needsConsent]). "No thanks" still transcribes, with the normal model. */
-    private fun askYiddishConsent(uri: Uri) {
+    private fun askYiddishConsent() {
         show(AlertDialog.Builder(this)
             .setTitle("Yiddish training")
             .setMessage(YiddishServer.DISCLOSURE)
             .setPositiveButton("Agree") { _, _ ->
                 prefs().edit().putBoolean(YiddishServer.CONSENT, true).apply()
-                decode(uri, yiddish = true)
+                begin(yiddish = true)
             }
-            .setNegativeButton("No thanks") { _, _ -> decode(uri, yiddish = false) })
+            .setNegativeButton("No thanks") { _, _ -> begin(yiddish = false) })
     }
 
-    private fun decode(uri: Uri, yiddish: Boolean) {
+    /** Android 13+ asks once for notifications, so the work can go on behind other apps. */
+    private fun begin(yiddish: Boolean) {
         this.yiddish = yiddish
+        if (Build.VERSION.SDK_INT >= 33 && WhisperAccessibilityService.instance != null &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            start()
+        }
+    }
+
+    private fun start() {
+        startedAt = System.currentTimeMillis()
+        startedUptime = SystemClock.elapsedRealtime()
+        ticker.post(tick)
         showProgress()
+        if (canHide()) moveTaskToBack(true)
+        decodeNext()
+    }
+
+    private fun canHide() = ShareNotice.allowed(this) && WhisperAccessibilityService.instance != null
+
+    /** Decodes the next file, or finishes when there is none left. */
+    private fun decodeNext() {
+        if (fileIndex >= files.size) { finishWith(); return }
+        val uri = files[fileIndex]
+        done = 0
+        at = 0
+        refresh()
         thread {
             val ok = try {
                 val file = File.createTempFile("pcm", null, cacheDir).also { pcm = it }
@@ -92,14 +172,31 @@ class ShareActivity : AppCompatActivity() {
                 Log.w(TAG, "Couldn't decode the shared file", e)
                 false
             }
-            ui { if (ok) nextPiece() else fail(NOT_AUDIO) }
+            ui {
+                when {
+                    ok -> nextPiece()
+                    // One unreadable file among several is skipped and named at the end.
+                    files.size > 1 -> { skipped++; nextFile() }
+                    else -> fail(NOT_AUDIO)
+                }
+            }
         }
     }
 
-    /** Sends the next piece of the file, or finishes when there is none left. */
+    /** The current file is done: its text becomes a paragraph of its own. */
+    private fun nextFile() {
+        if (texts.isNotEmpty()) finished += texts.joinToString(" ")
+        texts.clear()
+        pcm?.delete()
+        pcm = null
+        fileIndex++
+        decodeNext()
+    }
+
+    /** Sends the next piece of the file, or moves to the next file when there is none left. */
     private fun nextPiece() {
         val file = pcm ?: return
-        if (done >= file.length()) { finishWith(); return }
+        if (done >= file.length()) { nextFile(); return }
         showProgress()
         val start = done
         thread {
@@ -128,7 +225,7 @@ class ShareActivity : AppCompatActivity() {
         }
         val install = YiddishServer.installId(this)
         val result = YiddishServer.transcribeJob(this, wav, BuildConfig.VERSION_NAME, install, "app-share") { f ->
-            ui { showProgress(done + (f * piece.size).toLong()) }
+            ui { at = done + (f * piece.size).toLong(); refresh() }
         }
         if (!result.text.isNullOrBlank()) {
             val seconds = Math.round(piece.size / 3200.0) / 10.0
@@ -171,35 +268,62 @@ class ShareActivity : AppCompatActivity() {
             this.model = model
         }
         done += piece.size
+        at = done
         nextPiece()
     }
 
+    private fun hasText() = texts.isNotEmpty() || finished.isNotEmpty()
+
+    /** Stop (in the box or the notification) keeps what is already transcribed. */
+    private fun stop() {
+        if (!hasText()) { finish(); return }
+        notice = "Only the first part was transcribed."
+        finishWith()
+    }
+
     private fun finishWith() {
-        if (texts.isEmpty()) { fail(NO_WORDS); return }
-        val text = texts.joinToString(" ")
+        val paragraphs = finished + listOfNotNull(texts.takeIf { it.isNotEmpty() }?.joinToString(" "))
+        if (paragraphs.isEmpty()) { fail(if (skipped > 0) NOT_AUDIO else NO_WORDS); return }
+        val text = paragraphs.joinToString("\n\n")
         try { HistoryStore.add(this, text, model) } catch (e: Exception) { Log.w(TAG, "Couldn't save to history", e) }
         (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
             .setPrimaryClip(ClipData.newPlainText("Word for Word", text))
+        if (notice == null && skipped > 0) notice = "Couldn't read the sound in $skipped of the files."
         // Android 13 and newer show their own "copied" preview.
         val message = notice ?: if (Build.VERSION.SDK_INT < 33) "Copied to clipboard" else null
         message?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
+        // Done while he was in another app: the notification says so, and opens History.
+        if (startedAt > 0 && !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            ShareNotice.done(this, text, elapsed())
+        }
         finish()
     }
 
     /**
      * [retry] adds a "Try again" button, for failures where sending the same audio again can work.
-     * Closing after part of a long file was transcribed keeps that part.
+     * Closing after part of the files was transcribed keeps that part. With more files after this
+     * one (also files shared while this question waited), Close goes on to them.
      */
     private fun fail(message: String, retry: (() -> Unit)? = null) {
-        val close = {
-            if (texts.isEmpty()) finish()
+        working = false
+        val end = {
+            if (!hasText()) finish()
             else { notice = "Only the first part was transcribed."; finishWith() }
         }
+        val close = {
+            if (startedAt > 0 && fileIndex + 1 < files.size) {
+                notice = "Only part of the files was transcribed."
+                showProgress()
+                nextFile()
+            } else end()
+        }
+        // Behind another app: the notification says it stopped, and tapping it shows the question.
+        if (startedAt > 0 && !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) ShareNotice.problem(this, message)
         // Out of minutes or hours: offer the purchase right here, then carry on with the file (Isaac, 2026-11-25).
         if (retry != null && SubscribeSheet.offers(message)) {
             dialog?.dismiss()
             progress = null
-            dialog = SubscribeSheet.show(this, message == FreeMinutes.OUT_HOURS, null) { bought -> if (bought) retry() else close() }
+            dialog = SubscribeSheet.show(this, message == FreeMinutes.OUT_HOURS, null) { bought -> if (bought) retry() else end() }
             return
         }
         val b = AlertDialog.Builder(this).setMessage(message).setNegativeButton("Close") { _, _ -> close() }
@@ -207,17 +331,40 @@ class ShareActivity : AppCompatActivity() {
         show(b, close)
     }
 
-    /**
-     * Once [at] bytes of the file are typed out (after a piece, or as the Yiddish model reports it)
-     * it also says how far along it is.
-     */
-    private fun showProgress(at: Long = done) {
+    /** "Transcribing 2 of 3, 45%": which file, once there are several, and how far into it. */
+    private fun label(): String {
         val total = pcm?.length() ?: 0L
-        val label = if (at > 0 && total > 0) "Transcribing... ${at * 100 / total}%" else "Transcribing..."
-        progress?.let { it.text = label; return }
+        val count = if (files.size > 1) " ${minOf(fileIndex + 1, files.size)} of ${files.size}" else ""
+        return if (at > 0 && total > 0) "Transcribing$count, ${at * 100 / total}%" else "Transcribing$count..."
+    }
+
+    private fun percent(): Int? {
+        val total = pcm?.length() ?: 0L
+        return if (at > 0 && total > 0) (at * 100 / total).toInt() else null
+    }
+
+    /** How long it has taken so far, like 0:42 or 1:05:09. */
+    private fun elapsed(): String {
+        val s = (SystemClock.elapsedRealtime() - startedUptime) / 1000
+        return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60) else "%d:%02d".format(s / 60, s % 60)
+    }
+
+    /** Updates the box's label and timer, and the notification when the label changes. */
+    private fun refresh() {
+        val label = label()
+        progress?.text = "$label   ${elapsed()}"
+        if (working && label != notified && canHide()) {
+            notified = label
+            ShareNotice.progress(this, startedAt, label, percent())
+        }
+    }
+
+    /** Shows the progress box with its timer and Stop. Backing out of it hides it when the notification can take over. */
+    private fun showProgress() {
+        working = true
+        if (progress != null) { refresh(); return }
         val pad = (24 * resources.displayMetrics.density).toInt()
         val labelView = TextView(this).apply {
-            text = label
             textSize = 16f
             setPadding(pad, 0, 0, 0)
         }
@@ -227,11 +374,17 @@ class ShareActivity : AppCompatActivity() {
             addView(ProgressBar(context))
             addView(labelView)
         }
-        show(AlertDialog.Builder(this).setView(row))
+        show(AlertDialog.Builder(this).setView(row).setNegativeButton("Stop") { _, _ -> stop() }) {
+            dialog = null
+            progress = null
+            if (canHide()) moveTaskToBack(true) else finish()
+        }
         progress = labelView
+        notified = null
+        refresh()
     }
 
-    /** One dialog at a time. Backing out of a question or of the progress closes the screen and drops the result. */
+    /** One dialog at a time. Backing out of a question closes the screen and drops the result. */
     private fun show(builder: AlertDialog.Builder, onCancel: () -> Unit = { finish() }) {
         dialog?.dismiss()
         progress = null
@@ -245,9 +398,10 @@ class ShareActivity : AppCompatActivity() {
 
     private fun prefs() = getSharedPreferences("phonewhisper", MODE_PRIVATE)
 
-    private companion object {
-        const val TAG = "PhoneWhisper"
-        const val NO_WORDS = "No words came back from this file."
-        const val NOT_AUDIO = "Couldn't read the sound in this file."
+    companion object {
+        const val ACTION_STOP = "com.kafkasl.phonewhisper.STOP_SHARE"
+        private const val TAG = "PhoneWhisper"
+        private const val NO_WORDS = "No words came back from this file."
+        private const val NOT_AUDIO = "Couldn't read the sound in this file."
     }
 }

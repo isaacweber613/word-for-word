@@ -56,5 +56,7 @@ class WordForWordApp : Application() {
         Analytics.init(this)
         // Once per install, Google Play vouches for this phone to the free-minutes server.
         FreeMinutes.registerSoon(this)
+        // A new process has no shared files in progress; drop a notice left by one Android closed.
+        ShareNotice.cancelProgress(this)
     }
 }
