@@ -89,3 +89,6 @@ Each box allows 300 characters. Numbers: PostHog, Play build, no debug builds or
 7. Installs in first year: 0 - 10K (other choices: 10K - 100K, 100K - 1M, 1M+, I don't know).
 8. Changes: Faster results: audio is compressed while recording (12 times smaller uploads). The mic button remembers its spot in each app. Recordings that fail to transcribe stay in History to replay or share. Shorter, clearer error messages. Purchases retry if not confirmed right away.
 9. Ready: We ran the closed test with 12 or more testers for 14 days on real phones and fixed what they found. Every release passes an automated test that fails if text appears slower after speaking. The subscription was tested end to end with a license tester.
+
+Sent 2026-12-07 9:09 AM after Isaac's "Ok submit". Play Console: "We have your application for production access"; review usually 7 days or less, result by email to the account owner.
+
