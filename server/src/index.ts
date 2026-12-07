@@ -39,6 +39,9 @@
  *                            Failed checks list (table failed_checks).
  *   POST /v1/transcriptions  same JSON body as OpenRouter's /api/v1/audio/transcriptions. The
  *                            body's model is ignored. Answers like OpenRouter, with X-Model.
+ *                            Or raw Ogg ("Content-Type: audio/ogg") with the rest of that body,
+ *                            minus input_audio, as JSON in X-Options; the app streams it while recording.
+ *   HEAD /v1/transcriptions  the app's warm-up; answers 204 with "X-Accepts-Audio: ogg".
  *   GET  /v1/usage           {"used_seconds", "free_seconds", "month", "subscribed", "out", "access", "plan"}
  *   POST /v1/purchases       {"product_id", "purchase_token"}: a Google Play purchase to check
  *                            and count. Answers {"subscribed", "out"}.
@@ -451,6 +454,25 @@ function styleOptions(provider: unknown): Record<string, unknown> | null {
 /** The audio formats the app sends: Ogg Opus, and WAV below Android 10 or when a model refuses the Ogg. */
 const FORMATS = ["ogg", "wav"];
 
+/**
+ * The request as OpenRouter's JSON body: as sent, or built from raw Ogg ("audio/ogg", sent while the person is still
+ * talking, TranscriberClient.Upload) with the other settings in the X-Options header. Throws when either isn't valid.
+ */
+export async function transcriptionBody(request: Request): Promise<TranscriptionBody> {
+  const type = (request.headers.get("Content-Type") ?? "").split(";")[0].trim().toLowerCase();
+  if (type !== "audio/ogg") return await request.json();
+  const options = JSON.parse(request.headers.get("X-Options") ?? "{}");
+  if (!options || typeof options !== "object" || Array.isArray(options)) throw new Error("X-Options isn't an object");
+  return { ...options, input_audio: { data: base64Of(new Uint8Array(await request.arrayBuffer())), format: "ogg" } };
+}
+
+/** Standard base64, in pieces small enough for String.fromCharCode. */
+export function base64Of(b: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
 function error(status: number, message: string, code?: string): Response {
   return Response.json({ error: { message, ...(code ? { code } : {}) } }, { status });
 }
@@ -547,6 +569,12 @@ export async function handle(request: Request, env: Env, store: Store, now = new
   const month = monthOf(now);
   const later = async (work: Promise<unknown>) => { if (defer) defer(work); else await work; };
   const post = request.method === "POST";
+
+  // The app's warm-up as a recording starts (TranscriberClient.warm): opens the connection, and says the recording may
+  // come as raw Ogg (bytes as they are, a quarter fewer than base64 in JSON). Nothing is read or counted.
+  if (url.pathname === "/v1/transcriptions" && request.method === "HEAD") {
+    return new Response(null, { status: 204, headers: { "X-Accepts-Audio": "ogg" } });
+  }
 
   // Optional rate limits, before any database read or call to Google or OpenRouter. The phone check takes
   // anyone, so it counts per address; the others per phone.
@@ -654,7 +682,7 @@ export async function handle(request: Request, env: Env, store: Store, now = new
 
   let body: TranscriptionBody;
   try {
-    body = await request.json();
+    body = await transcriptionBody(request);
   } catch {
     return error(400, "The request isn't valid JSON.");
   }

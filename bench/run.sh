@@ -29,6 +29,10 @@ for c in clip10s clip60s clip300s; do
   "$ADB" shell "cat /data/local/tmp/$c.pcm | run-as $PKG sh -c 'cat > files/bench/$c.pcm'"
   "$ADB" shell rm /data/local/tmp/$c.pcm
 done
+# The speech detector's weights, as the app downloads them at its first dictation, so every run trims pauses alike.
+"$ADB" push models/silero-vad-v6.bin /data/local/tmp/silero-vad-v6.bin >/dev/null
+"$ADB" shell "cat /data/local/tmp/silero-vad-v6.bin | run-as $PKG sh -c 'cat > files/silero-vad-v6.bin'"
+"$ADB" shell rm /data/local/tmp/silero-vad-v6.bin
 "$ADB" reverse tcp:$PORT tcp:$PORT >/dev/null
 
 rm -rf "bench/out/$LABEL"; mkdir -p "bench/out/$LABEL"

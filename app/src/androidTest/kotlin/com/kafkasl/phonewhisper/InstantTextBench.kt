@@ -75,8 +75,8 @@ class InstantTextBench {
         val piece = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         // startRecording
         val out = ByteArrayOutputStream()
-        val opus = OggOpus.Stream.start()
         CloudTranscription.warm(context)
+        val take = CloudTranscription.begin(context)
         // The microphone thread, at the microphone's pace.
         val start = System.nanoTime()
         var at = 0
@@ -86,7 +86,7 @@ class InstantTextBench {
             while (System.nanoTime() < due) LockSupport.parkNanos(due - System.nanoTime())
             val buf = clip.copyOfRange(at, at + n)
             out.write(buf, 0, n)
-            opus?.write(buf, n)
+            take.write(buf, n)
             at += n
         }
         // The release: stopAndTranscribe on the main thread.
@@ -97,7 +97,7 @@ class InstantTextBench {
         main.post {
             released = System.nanoTime()
             val pcm = out.toByteArray()
-            CloudTranscription.run(context, WavWriter.encode(pcm), opus) { o ->
+            CloudTranscription.send(context, pcm, take) { o ->
                 main.post { text = o.text; typedAt = System.nanoTime(); done.countDown() }
             }
         }

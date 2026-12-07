@@ -19,8 +19,9 @@ import kotlin.math.tanh
  * (SileroVadTest).
  *
  * Its weights (1.2 MB, models/silero-vad-v6.bin in this repository, taken from the ONNX file
- * faster-whisper ships) are downloaded only when "Live transcription" is turned on, so the app
- * stays the same size for everyone else.
+ * faster-whisper ships) are downloaded when "Live transcription" is turned on, or in the background
+ * at the first dictation, which uses them to cut long pauses (CloudTranscription.Take). They stay
+ * out of the app download, which would grow by half (2.4 MB).
  */
 class SileroVad(private val w: Weights) {
     /** The model's numbers, in the order models/silero-vad-v6.bin stores them. Shared by every recording. */
@@ -57,6 +58,19 @@ class SileroVad(private val w: Weights) {
             val f = file(context)
             if (!f.exists()) return null
             return try { Weights(f.readBytes()).also { loaded = it } } catch (e: Exception) { f.delete(); null }
+        }
+
+        @Volatile private var downloading = false
+
+        /**
+         * Downloads the weights in the background if they aren't here yet: a dictation take without
+         * them is sent with its pauses (CloudTranscription.Take), the next one is trimmed.
+         */
+        fun downloadSoon(context: Context) {
+            if (downloading || downloaded(context)) return
+            downloading = true
+            val app = context.applicationContext
+            kotlin.concurrent.thread { try { download(app) } finally { downloading = false } }
         }
 
         /** Downloads the weights (blocking; call off the main thread). Null when done, or what went wrong. */

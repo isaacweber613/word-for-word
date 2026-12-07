@@ -178,6 +178,68 @@ describe("transcription server", () => {
     expect(monthOf(now)).toBe("2026-11");
   });
 
+  it("says on the warm-up that it takes raw Ogg, without reading the store", async () => {
+    const res = await handle(new Request("https://example.com/v1/transcriptions", { method: "HEAD" }), env,
+      {} as Store, now, ok);
+    expect(res.status).toBe(204);
+    expect(res.headers.get("X-Accepts-Audio")).toBe("ogg");
+  });
+
+  it("takes raw Ogg with the settings in X-Options, streamed in pieces, and sends OpenRouter the same JSON", async () => {
+    const ogg = oggOpus(12);
+    const options = { model: "microsoft/mai-transcribe-2", language: "en",
+      provider: { options: { azure: { enhancedMode: { modelOptions: { transcribeStyle: "clean" } } } } } };
+    const forwarded: Record<string, unknown>[] = [];
+    const fetcher = (async (_u: string, init: RequestInit) => {
+      forwarded.push(JSON.parse(init.body as string));
+      return Response.json({ text: "hello" });
+    }) as unknown as typeof fetch;
+    // As the app sends it while recording: a page at a time, with no length up front.
+    const pieces = [ogg.subarray(0, 100), ogg.subarray(100, 1001), ogg.subarray(1001)];
+    const body = new ReadableStream<Uint8Array>({
+      start(c) { for (const p of pieces) c.enqueue(new Uint8Array(p)); c.close(); },
+    });
+    const { s, store } = memoryStore();
+    const raw = await handle(new Request("https://example.com/v1/transcriptions", {
+      method: "POST", body, duplex: "half",
+      headers: { "X-Device-Id": device, "Content-Type": "audio/ogg", "X-Options": JSON.stringify(options) },
+    } as RequestInit), env, store, now, fetcher);
+    expect(raw.status).toBe(200);
+    expect(await raw.json()).toEqual({ text: "hello" });
+    expect(s.free).toBeCloseTo(12, 5);
+
+    // The same recording in JSON reaches OpenRouter as the same body.
+    const json = await handle(new Request("https://example.com/v1/transcriptions", {
+      method: "POST", headers: { "X-Device-Id": device },
+      body: JSON.stringify({ ...options, input_audio: { data: ogg.toString("base64"), format: "ogg" } }),
+    }), env, memoryStore().store, now, fetcher);
+    expect(json.status).toBe(200);
+    expect(forwarded[0]).toEqual(forwarded[1]);
+    expect((forwarded[0].input_audio as { data: string }).data).toBe(ogg.toString("base64"));
+  });
+
+  it("refuses raw Ogg with settings that aren't a JSON object, before counting anything", async () => {
+    const { s, store } = memoryStore();
+    for (const options of ["not json", "[1]", "null"]) {
+      const res = await handle(new Request("https://example.com/v1/transcriptions", {
+        method: "POST", body: new Uint8Array(oggOpus(5)),
+        headers: { "X-Device-Id": device, "Content-Type": "audio/ogg", "X-Options": options },
+      }), env, store, now, ok);
+      expect(res.status).toBe(400);
+    }
+    expect(s.free).toBe(0);
+  });
+
+  it("refuses raw bytes that aren't Ogg Opus, like any audio it can't measure", async () => {
+    const { s, store } = memoryStore();
+    const res = await handle(new Request("https://example.com/v1/transcriptions", {
+      method: "POST", body: new Uint8Array(wav(5)),
+      headers: { "X-Device-Id": device, "Content-Type": "audio/ogg", "X-Options": "{}" },
+    }), env, store, now, ok);
+    expect(res.status).toBe(400);
+    expect(s.free).toBe(0);
+  });
+
   it("passes audio to OpenRouter with the server's key and the picked model, and counts the seconds", async () => {
     const { s, store } = memoryStore({ models: { free: [{ id: "nvidia/nemotron-3.5-transcribe", per_hour: 0.06 }], paid: [] } });
     let sentKey = "", sentModel = "";

@@ -22,7 +22,15 @@ import com.kafkasl.phonewhisper.PauseSplitter.Companion.THRESHOLD
  * Input is 16 kHz, 16-bit mono PCM, as the microphone gives it. The recording thread feeds it and
  * the main thread finishes it; after [finish], [feed] takes nothing more.
  */
-class SpeechGate(private val speech: (FloatArray) -> Float) {
+class SpeechGate(
+    /**
+     * Frames of speech a stretch needs before it is let through. Live transcription's pieces use
+     * Silero's 250 ms default so a cough isn't sent alone; trimming a whole recording uses 1, so a
+     * short word like "yes" between two pauses is never dropped (a cough costs only its length).
+     */
+    private val minSpeechFrames: Int = MIN_SPEECH_FRAMES,
+    private val speech: (FloatArray) -> Float,
+) {
     sealed interface Event
     /** 16-bit PCM to send. */
     class Audio(val pcm: ByteArray) : Event
@@ -94,7 +102,7 @@ class SpeechGate(private val speech: (FloatArray) -> Float) {
         // In speech, only a clear drop counts as quiet; after a quiet frame, speech must clearly start again.
         val talking = if (quietRun == 0) p >= END_THRESHOLD else p >= THRESHOLD
         if (talking) { speechFrames++; quietRun = 0 } else quietRun++
-        if (speechFrames >= MIN_SPEECH_FRAMES) open = true
+        if (speechFrames >= minSpeechFrames) open = true
         if (quietRun >= PAUSE_FRAMES) close(out) else if (open) release(out)
     }
 
