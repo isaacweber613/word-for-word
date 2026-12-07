@@ -16,14 +16,16 @@ ADB="$SDK/platform-tools/adb.exe"; [ -e "$ADB" ] || ADB="$SDK/platform-tools/adb
 BT=$(ls -d "$SDK/build-tools/"* | tail -1)
 PKG=com.isaacweber.wordforword
 ACT=$PKG/com.kafkasl.phonewhisper.MainActivity
+# Windows tools (apksigner.bat) need a Windows path to the key.
+KS="$HOME/.android/debug.keystore"; command -v cygpath >/dev/null && KS=$(cygpath -m "$KS")
 
 [ -n "${SKIP_BUILD:-}" ] || ./gradlew assemblePlayRelease -q
 mkdir -p "bench/out/$LABEL"
 APK="bench/out/$LABEL/play-release.apk"
 TMP="bench/out/$LABEL/aligned.apk"
 "$BT/zipalign" -f -p 4 app/build/outputs/apk/play/release/app-play-release*.apk "$TMP"
-"$BT/apksigner.bat" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --key-pass pass:android --out "$APK" "$TMP" 2>/dev/null \
-  || "$BT/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --key-pass pass:android --out "$APK" "$TMP"
+"$BT/apksigner.bat" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$APK" "$TMP" 2>/dev/null \
+  || "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$APK" "$TMP"
 rm -f "$TMP" "$APK.idsig"
 echo "APK size: $(stat -c %s "$APK") bytes"
 # A fresh install each time, so both builds start from the same compiled state (no leftover profile).
