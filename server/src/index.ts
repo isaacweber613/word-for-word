@@ -39,6 +39,11 @@
  *                            Failed checks list (table failed_checks).
  *   POST /v1/transcriptions  same JSON body as OpenRouter's /api/v1/audio/transcriptions. The
  *                            body's model is ignored. Answers like OpenRouter, with X-Model.
+ *                            Or raw Ogg ("Content-Type: audio/ogg") with the rest of that body,
+ *                            minus input_audio, as JSON in X-Options; the app streams it while recording.
+ *                            X-Recording-Id (the app's own name for the recording) makes every try at
+ *                            the same recording hold and count once (review 2026-12-07).
+ *   HEAD /v1/transcriptions  the app's warm-up; answers 204 with "X-Accepts-Audio: ogg".
  *   GET  /v1/usage           {"used_seconds", "free_seconds", "month", "subscribed", "out", "access", "plan"}
  *   POST /v1/purchases       {"product_id", "purchase_token"}: a Google Play purchase to check
  *                            and count. Answers {"subscribed", "out"}.
@@ -448,8 +453,76 @@ function styleOptions(provider: unknown): Record<string, unknown> | null {
   return Object.keys(out).length ? out : null;
 }
 
-/** The audio formats the app sends: Ogg Opus, and WAV below Android 10 or when a model refuses the Ogg. */
+/**
+ * The audio formats the app sends: Ogg Opus, and WAV below Android 10 or when a model refuses the Ogg.
+ */
 const FORMATS = ["ogg", "wav"];
+
+/**
+ * The most a recording's body may be before it is read into memory (bytes), so a hand-made request or a stuck upload
+ * can't fill a Worker's memory (review 2026-12-07). 16 kHz 16-bit mono WAV, the largest audio the app sends, is 32,000
+ * bytes a second, and base64 in JSON adds a third: 32 MB is about 12 minutes of that, under a Worker's 128 MB and over
+ * the app's largest piece (a shared file at most 330 s). A phone whose MAX_RECORDING_SECONDS is set makes it smaller.
+ */
+export const MAX_BODY_BYTES = 32 * 1024 * 1024;
+
+/** The limit for this server's requests: MAX_BODY_BYTES, or less when MAX_RECORDING_SECONDS is set. */
+export function bodyLimit(env: Env): number {
+  const seconds = Number(env.MAX_RECORDING_SECONDS);
+  if (!env.MAX_RECORDING_SECONDS || !Number.isFinite(seconds) || seconds <= 0) return MAX_BODY_BYTES;
+  // 64,000 bytes a second: the app's WAV with base64 and JSON around it, with room to spare.
+  return Math.min(MAX_BODY_BYTES, Math.ceil(seconds * 64_000) + 16_384);
+}
+
+/** The request's body, refused (null) past [limit] bytes: its declared length first, then as it arrives. */
+async function bodyBytes(request: Request, limit: number): Promise<Uint8Array | null> {
+  const said = Number(request.headers.get("Content-Length") ?? "");
+  if (Number.isFinite(said) && said > limit) return null;
+  if (!request.body) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    parts.push(value);
+  }
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.byteLength; }
+  return out;
+}
+
+/**
+ * The request as OpenRouter's JSON body: as sent, or built from raw Ogg ("audio/ogg", sent while the person is still
+ * talking, TranscriberClient.Upload) with the other settings in the X-Options header. Throws when either isn't valid,
+ * or when the body is past [limit] bytes.
+ */
+export async function transcriptionBody(request: Request, limit = MAX_BODY_BYTES): Promise<TranscriptionBody> {
+  const type = (request.headers.get("Content-Type") ?? "").split(";")[0].trim().toLowerCase();
+  // Read in pieces and stop at [limit], so a body with no length up front (the app's upload while recording) is bounded too.
+  const bytes = await bodyBytes(request, limit);
+  if (!bytes) throw new BodyTooLarge();
+  if (type !== "audio/ogg") return JSON.parse(new TextDecoder().decode(bytes)) as TranscriptionBody;
+  const options = JSON.parse(request.headers.get("X-Options") ?? "{}");
+  if (!options || typeof options !== "object" || Array.isArray(options)) throw new Error("X-Options isn't an object");
+  return { ...options, input_audio: { data: base64Of(bytes), format: "ogg" } };
+}
+
+/** A recording's body past [bodyLimit]: refused with 413 before it is read whole. */
+export class BodyTooLarge extends Error {}
+
+/** Standard base64, in pieces small enough for String.fromCharCode. */
+export function base64Of(b: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000));
+  return btoa(s);
+}
 
 function error(status: number, message: string, code?: string): Response {
   return Response.json({ error: { message, ...(code ? { code } : {}) } }, { status });
@@ -479,6 +552,16 @@ export function failureReason(v: unknown): string {
 function deviceOf(request: Request): string | null {
   const id = request.headers.get("X-Device-Id") ?? "";
   return /^[0-9a-f]{64}$/.test(id) ? id : null;
+}
+
+/**
+ * The phone's own name for a recording (X-Recording-Id), or null: the app names each dictation and every try at it
+ * (its upload while recording, the whole file sent again, the backup model) with the same one, so the server holds
+ * and counts that recording once (review 2026-12-07). The app uses a UUID.
+ */
+function recordingOf(request: Request): string | null {
+  const id = request.headers.get("X-Recording-Id") ?? "";
+  return /^[A-Za-z0-9_.-]{8,64}$/.test(id) ? id : null;
 }
 
 /** Device labels that pass: basic integrity is enough (Isaac, 2026-11-22); the stronger ones include it. */
@@ -547,6 +630,12 @@ export async function handle(request: Request, env: Env, store: Store, now = new
   const month = monthOf(now);
   const later = async (work: Promise<unknown>) => { if (defer) defer(work); else await work; };
   const post = request.method === "POST";
+
+  // The app's warm-up as a recording starts (TranscriberClient.warm): opens the connection, and says the recording may
+  // come as raw Ogg (bytes as they are, a quarter fewer than base64 in JSON). Nothing is read or counted.
+  if (url.pathname === "/v1/transcriptions" && request.method === "HEAD") {
+    return new Response(null, { status: 204, headers: { "X-Accepts-Audio": "ogg" } });
+  }
 
   // Optional rate limits, before any database read or call to Google or OpenRouter. The phone check takes
   // anyone, so it counts per address; the others per phone.
@@ -653,9 +742,15 @@ export async function handle(request: Request, env: Env, store: Store, now = new
   if (!device) return error(400, "Missing device ID.");
 
   let body: TranscriptionBody;
+  const cap = bodyLimit(env);
+  const said = Number(request.headers.get("Content-Length") ?? "");
+  if (Number.isFinite(said) && said > cap) {
+    return error(413, "That recording is too long to send in one piece. Try a shorter one.", "too_long");
+  }
   try {
-    body = await request.json();
-  } catch {
+    body = await transcriptionBody(request, cap);
+  } catch (e) {
+    if (e instanceof BodyTooLarge) return error(413, "That recording is too long to send in one piece. Try a shorter one.", "too_long");
     return error(400, "The request isn't valid JSON.");
   }
   const audio = body.input_audio?.data;
@@ -677,14 +772,36 @@ export async function handle(request: Request, env: Env, store: Store, now = new
   // once on a phone's, a code's or a subscription's last second were all typed and paid for by Isaac). The hold is
   // also a row (table recording_holds), given back if no work ever settles it (RECORDING_RUNS_MS).
   // Its time is when it is held, after the upload, when the app's 70 s wait for the answer starts.
-  const id = crypto.randomUUID(), at = Date.now();
-  let pick: { bucket: Bucket; paid: boolean } | null = null, hold: Hold | null = null;
-  for (const p of choices(a, now.getTime(), free, grantOnly)) {
-    const h: Hold = { id, device, month, bucket: p.bucket, seconds: length, sub: a.sub, grant: a.grant, at };
-    if (await store.reserve(h, limitOf(p.bucket, a, free))) { pick = p; hold = h; break; }
+  // The phone's own name for the recording (X-Recording-Id) makes a retry of it, after its upload dropped or the
+  // whole file went again, find that hold instead of holding again (review 2026-12-07), and find it counted once it
+  // was: then this call sends the audio and counts nothing.
+  const id = crypto.randomUUID(), at = Date.now(), recording = recordingOf(request);
+  const options = choices(a, now.getTime(), free, grantOnly);
+  let pick: { bucket: Bucket; paid: boolean } | null = null, hold: Hold | null = null, counted = false;
+  // A retry of the same recording (X-Recording-Id): its time was held, or counted, by the first try, so it goes
+  // through even when nothing is left now. The models are those its bucket gets, as the first try's were.
+  const prior = recording ? await store.claimed(device, recording) : null;
+  // A retry must be the same recording: its audio can't be longer than the first try's hold, bar one second for how
+  // each side measured it. A try that counted nothing may be longer (the app's WAV fallback sends the untrimmed audio
+  // after a model refused the trimmed Ogg). Without this, one paid recording's ID could type a longer one for free.
+  const remembered = prior ? (prior.kind === "settled" ? prior.seconds : prior.hold.seconds) : 0;
+  const uncharged = prior?.kind === "reused" && (prior.charged ?? 0) === 0;
+  if (prior && !uncharged && length > remembered + 1) {
+    return error(400, "That recording is longer than the one it was sent as.", "recording_changed");
   }
-  if (!pick || !hold) return outOfTime(a, now.getTime(), free);
-  const held: Hold = hold, models = pick.paid ? a.models.paid : a.models.free;
+  if (prior) {
+    const bucket = prior.kind === "settled" ? options[0]?.bucket ?? "free" : prior.hold.bucket;
+    pick = { bucket, paid: bucket === "free" ? subscribed(a.sub, now.getTime()) : true };
+    if (prior.kind === "settled") counted = true; else hold = prior.hold;
+  } else {
+    for (const p of options) {
+      const h: Hold = { id, device, month, bucket: p.bucket, seconds: length, sub: a.sub, grant: a.grant, at, recording };
+      const c = await store.claim(h, limitOf(p.bucket, a, free));
+      if (c) { pick = p; if (c.kind === "settled") counted = true; else hold = c.hold; break; }
+    }
+  }
+  if (!pick) return outOfTime(a, now.getTime(), free);
+  const models = pick.paid ? a.models.paid : a.models.free;
 
   const key = env.OPENROUTER_PAID_KEY && !grantOnly && subscribed(a.sub, now.getTime()) ? env.OPENROUTER_PAID_KEY : env.OPENROUTER_KEY;
   const send = (b: object) => fetcher(OPENROUTER_URL, {
@@ -726,12 +843,14 @@ export async function handle(request: Request, env: Env, store: Store, now = new
   // runs up to 30 s after the answer is sent or the phone hangs up, and a crash, resource pressure or a shutdown can stop
   // it sooner, so a hold no work settled is given back later (RECORDING_RUNS_MS). Only audio that came back as text
   // counts: the length held becomes what OpenRouter measured, or is given back, after the answer goes back.
-  await later(answer.then(async ({ status, text, used }) => {
+  // A recording this server already counted (the same X-Recording-Id sent again) is typed again and counts nothing.
+  const settling = counted ? null : hold;
+  if (settling) await later(answer.then(async ({ status, text, used }) => {
     const typed = status >= 200 && status < 300 ? used : null;
-    const charged = typed ? planSeconds(text, length, typed, held.bucket === "free" ? FREE_BASE_PER_HOUR : PAID_BASE_PER_HOUR) : 0;
+    const charged = typed ? planSeconds(text, length, typed, settling.bucket === "free" ? FREE_BASE_PER_HOUR : PAID_BASE_PER_HOUR) : 0;
     // Bought hours held below zero stay there until the next top-up, which counts from zero (Store.addTopup): clipped to
     // zero here, another recording's hold still out in them came back as hours nobody bought (Codex review of 52c15aa).
-    await store.settle(held, charged);
+    await store.settle(settling, charged);
   }));
   const { status, text, used } = await answer;
   return new Response(text, { status, headers: { "Content-Type": "application/json", ...(used ? { "X-Model": used.id } : {}) } });

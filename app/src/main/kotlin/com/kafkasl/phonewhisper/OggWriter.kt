@@ -14,36 +14,61 @@ object OggWriter {
     /** [packets] are raw Opus packets; [preSkip] is in 48 kHz samples; [inputRate] is informational. */
     fun write(packets: List<ByteArray>, preSkip: Int, inputRate: Int, channels: Int = 1): ByteArray {
         val out = ByteArrayOutputStream()
-        var seq = 0
-        val head = ByteArrayOutputStream().apply {
-            write("OpusHead".toByteArray())
-            write(1); write(channels)
-            le16(this, preSkip); le32(this, inputRate); le16(this, 0); write(0)
-        }.toByteArray()
-        page(out, listOf(head), 0L, seq++, 0x02)
-        val vendor = "Word for Word".toByteArray()
-        val tags = ByteArrayOutputStream().apply {
-            write("OpusTags".toByteArray()); le32(this, vendor.size); write(vendor); le32(this, 0)
-        }.toByteArray()
-        page(out, listOf(tags), 0L, seq++, 0)
-
-        var granule = preSkip.toLong()
-        // Up to a second of packets per page, and never more than a page's 255 segments.
-        val chunks = mutableListOf<MutableList<ByteArray>>()
-        var segs = 0
-        for (p in packets) {
-            val need = p.size / 255 + 1
-            if (chunks.isEmpty() || chunks.last().size >= PACKETS_PER_PAGE || segs + need > 255) {
-                chunks.add(mutableListOf()); segs = 0
-            }
-            chunks.last().add(p); segs += need
-        }
-        if (chunks.isEmpty()) page(out, emptyList(), granule, seq, 0x04)
-        chunks.forEachIndexed { i, chunk ->
-            chunk.forEach { granule += samples48k(it) }
-            page(out, chunk, granule, seq++, if (i == chunks.lastIndex) 0x04 else 0)
-        }
+        val pages = Pages(inputRate, channels) { out.write(it) }
+        pages.preSkip = preSkip
+        packets.forEach { pages.add(it) }
+        pages.finish()
         return out.toByteArray()
+    }
+
+    /**
+     * Writes the same file as [write] a page at a time, so it can be uploaded while it is being
+     * recorded (CloudTranscription.Take). Each finished page goes to [out] as soon as the next
+     * packet starts a new one; the head and tags go out with the first audio page, so a recording
+     * shorter than a page sends nothing until [finish]. The last page waits for [finish], which
+     * marks it as the end of the stream.
+     */
+    class Pages(private val inputRate: Int, private val channels: Int = 1, private val out: (ByteArray) -> Unit) {
+        /** In 48 kHz samples; set before the first page goes out. */
+        var preSkip = 312
+        private var seq = 0
+        private var started = false
+        private var granule = 0L
+        private val pending = ArrayList<ByteArray>()
+        private var segs = 0
+
+        fun add(packet: ByteArray) {
+            val need = packet.size / 255 + 1
+            // Up to a second of packets per page, and never more than a page's 255 segments.
+            if (pending.size >= PACKETS_PER_PAGE || segs + need > 255) flush(last = false)
+            pending.add(packet); segs += need
+        }
+
+        /** Sends what's left as the last page. */
+        fun finish() = flush(last = true)
+
+        private fun flush(last: Boolean) {
+            val bytes = ByteArrayOutputStream()
+            if (!started) {
+                started = true
+                granule = preSkip.toLong()
+                val head = ByteArrayOutputStream().apply {
+                    write("OpusHead".toByteArray())
+                    write(1); write(channels)
+                    le16(this, preSkip); le32(this, inputRate); le16(this, 0); write(0)
+                }.toByteArray()
+                page(bytes, listOf(head), 0L, seq++, 0x02)
+                val vendor = "Word for Word".toByteArray()
+                val tags = ByteArrayOutputStream().apply {
+                    write("OpusTags".toByteArray()); le32(this, vendor.size); write(vendor); le32(this, 0)
+                }.toByteArray()
+                page(bytes, listOf(tags), 0L, seq++, 0)
+            }
+            pending.forEach { granule += samples48k(it) }
+            page(bytes, pending, granule, if (last && pending.isEmpty()) seq else seq++, if (last) 0x04 else 0)
+            pending.clear(); segs = 0
+            out(bytes.toByteArray())
+        }
     }
 
     /** Length of one Opus packet in 48 kHz samples, from its first byte (RFC 6716, 3.1). */

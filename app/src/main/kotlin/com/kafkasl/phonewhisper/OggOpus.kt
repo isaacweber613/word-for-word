@@ -4,6 +4,7 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
 import android.util.Log
+import java.io.ByteArrayOutputStream
 import java.nio.ByteOrder
 import java.util.concurrent.LinkedBlockingQueue
 import kotlin.concurrent.thread
@@ -23,16 +24,20 @@ import kotlin.concurrent.thread
 object OggOpus {
     private const val TAG = "PhoneWhisper"
     private const val RATE = 16000
-    private const val BIT_RATE = 24000
+    /** Recordings sent for transcription; see bench/README.md for the bitrate tests behind it. */
+    const val BIT_RATE = 24000
+    /** The most microphone audio held while the encoder stalls: 5 s of 16 kHz 16-bit PCM (see Stream). */
+    private const val MAX_QUEUED_BYTES = 5 * RATE * 2
 
     /** [wav] is 16 kHz, 16-bit mono with a 44-byte header, as WavWriter makes it. Null on failure. */
-    fun encode(wav: ByteArray): ByteArray? {
+    fun encode(wav: ByteArray, bitRate: Int = BIT_RATE): ByteArray? {
         if (Build.VERSION.SDK_INT < 29 || wav.size <= 44) return null
         var encoder: Encoder? = null
+        val out = ByteArrayOutputStream()
         return try {
-            encoder = Encoder()
+            encoder = Encoder(bitRate) { out.write(it) }
             encoder.feed(wav, 44, wav.size - 44)
-            encoder.finish()
+            if (encoder.finish()) out.toByteArray() else null
         } catch (e: Exception) {
             Log.w(TAG, "Couldn't compress the recording; sending WAV", e)
             null
@@ -44,52 +49,116 @@ object OggOpus {
     /**
      * Compresses 16 kHz, 16-bit mono audio as it is recorded, on its own thread. Call [write] with
      * each piece from the microphone, then [finish] once, or [cancel] to throw it away.
+     *
+     * With a [gate], only what it lets through is compressed: long pauses are cut down to the
+     * quiet it keeps around speech (SpeechGate), so less audio is uploaded and transcribed.
+     * [pages] gets the Ogg file a page at a time as it is made, on this stream's thread, so it can
+     * be uploaded while the person is still talking (CloudTranscription.Take).
      */
-    class Stream private constructor() {
+    class Stream private constructor(
+        private val bitRate: Int,
+        private val gate: SpeechGate?,
+        private val pages: ((ByteArray) -> Unit)?,
+    ) {
         private val queue = LinkedBlockingQueue<ByteArray>()
         private val end = ByteArray(0)
+        private val file = ByteArrayOutputStream()
         @Volatile private var result: ByteArray? = null
+        @Volatile private var canceled = false
+        /** Samples compressed: all of them, or only what the gate let through. */
+        @Volatile var samplesKept = 0L; private set
+
+        /*
+         * The microphone's pieces wait here for the encoder, which keeps up with real time. Should it stall
+         * (a busy phone, the codec's first frames), [write] waits instead of piling up microphone audio in
+         * memory: at most [MAX_QUEUED_BYTES] (5 s of 16 kHz 16-bit PCM) is ever held. If the encoder stopped
+         * for good, writes are dropped (the take then fails to compress, and goes as WAV).
+         */
+        private val lock = Object()
+        private var queuedBytes = 0
+        private var stopped = false
+
+        private fun enqueue(piece: ByteArray) {
+            synchronized(lock) {
+                while (!stopped && queuedBytes > 0 && queuedBytes + piece.size > MAX_QUEUED_BYTES) {
+                    lock.wait(1000)
+                }
+                if (stopped) return
+                queuedBytes += piece.size
+            }
+            queue.put(piece)
+        }
+
+        private fun take(): ByteArray {
+            val piece = queue.take()
+            synchronized(lock) {
+                queuedBytes = (queuedBytes - piece.size).coerceAtLeast(0)
+                lock.notifyAll()
+            }
+            return piece
+        }
+
         private val worker = thread(name = "opus-stream") {
             var encoder: Encoder? = null
             try {
-                encoder = Encoder()
-                while (true) {
-                    val piece = queue.take()
-                    if (piece === end) break
-                    encoder.feed(piece, 0, piece.size)
+                val e = Encoder(bitRate) { bytes ->
+                    file.write(bytes)
+                    if (!canceled) pages?.invoke(bytes)
                 }
-                result = encoder.finish()
+                encoder = e
+                fun feed(pcm: ByteArray) { e.feed(pcm, 0, pcm.size); samplesKept += pcm.size / 2 }
+                while (true) {
+                    val piece = take()
+                    if (piece === end) break
+                    if (gate == null) feed(piece)
+                    else for (ev in gate.feed(piece, piece.size)) if (ev is SpeechGate.Audio) feed(ev.pcm)
+                }
+                if (!canceled) {
+                    if (gate != null) for (ev in gate.finish()) if (ev is SpeechGate.Audio) feed(ev.pcm)
+                    if (e.finish()) result = file.toByteArray()
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Couldn't compress while recording; compressing after", e)
             } finally {
                 encoder?.release()
+                synchronized(lock) { stopped = true; lock.notifyAll() }
             }
         }
 
-        fun write(pcm: ByteArray, n: Int) { queue.put(pcm.copyOf(n)) }
+        fun write(pcm: ByteArray, n: Int) { enqueue(pcm.copyOf(n)) }
 
-        /** Waits for the last pieces and returns the Ogg file, or null if compressing failed. */
+        /**
+         * Waits for the last pieces and returns the whole Ogg file, or null if compressing failed or
+         * the gate let nothing through (it heard no speech). The last page goes to [pages] first.
+         */
         fun finish(): ByteArray? { queue.put(end); worker.join(); return result }
 
-        fun cancel() { queue.clear(); queue.put(end) }
+        fun cancel() {
+            canceled = true
+            synchronized(lock) { stopped = true; queuedBytes = 0; lock.notifyAll() }
+            queue.clear()
+            queue.put(end)
+        }
 
         companion object {
             /** Null on phones older than Android 10, which send WAV. */
-            fun start(): Stream? = if (Build.VERSION.SDK_INT >= 29) Stream() else null
+            fun start(bitRate: Int = BIT_RATE, gate: SpeechGate? = null, pages: ((ByteArray) -> Unit)? = null): Stream? =
+                if (Build.VERSION.SDK_INT >= 29) Stream(bitRate, gate, pages) else null
         }
     }
 
-    /** Feeds audio to Android's Opus encoder and collects the packets for [OggWriter]. */
-    private class Encoder {
+    /** Feeds audio to Android's Opus encoder and hands Ogg pages to [out] as they fill (OggWriter.Pages). */
+    private class Encoder(bitRate: Int, out: (ByteArray) -> Unit) {
         private val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
         private val info = MediaCodec.BufferInfo()
-        private val packets = ArrayList<ByteArray>()
-        private var preSkip = 312 // libopus's usual delay at 48 kHz, if the encoder doesn't say
+        private val pages = OggWriter.Pages(RATE, 1, out)
+        private var packets = 0
+        private var bytes = 0L
         private var samples = 0L
 
         init {
             val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, RATE, 1)
-                .apply { setInteger(MediaFormat.KEY_BIT_RATE, BIT_RATE) }
+                .apply { setInteger(MediaFormat.KEY_BIT_RATE, bitRate) }
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             codec.start()
         }
@@ -113,16 +182,17 @@ object OggOpus {
             }
         }
 
-        fun finish(): ByteArray? {
+        /** Sends the last page. False when something went wrong and the file shouldn't be used. */
+        fun finish(): Boolean {
             while (true) {
                 val i = codec.dequeueInputBuffer(10_000)
                 if (i >= 0) { codec.queueInputBuffer(i, 0, 0, pts(), MediaCodec.BUFFER_FLAG_END_OF_STREAM); break }
                 drain(wait = false)
             }
             while (!drain(wait = true)) { /* the last packets */ }
-            val ogg = OggWriter.write(packets, preSkip, RATE)
+            pages.finish()
             // Something went wrong if it isn't much smaller than the WAV (2 bytes a sample); send the WAV then.
-            return ogg.takeIf { packets.isNotEmpty() && it.size < samples }
+            return packets > 0 && bytes < samples
         }
 
         fun release() {
@@ -145,7 +215,7 @@ object OggOpus {
                     codec.outputFormat.getByteBuffer("csd-1")?.let { b ->
                         if (b.remaining() >= 8) {
                             val ns = b.duplicate().order(ByteOrder.LITTLE_ENDIAN).long
-                            if (ns in 1..1_000_000_000L) preSkip = (ns * 48_000 / 1_000_000_000L).toInt()
+                            if (ns in 1..1_000_000_000L) pages.preSkip = (ns * 48_000 / 1_000_000_000L).toInt()
                         }
                     }
                 } else if (o >= 0) {
@@ -155,7 +225,9 @@ object OggOpus {
                         val p = ByteArray(info.size)
                         out.position(info.offset)
                         out.get(p)
-                        packets.add(p)
+                        pages.add(p)
+                        packets++
+                        bytes += p.size
                     }
                     codec.releaseOutputBuffer(o, false)
                     if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return true

@@ -90,4 +90,53 @@ class TranscriberClientTest {
         assertEquals(FreeMinutes.OUT_HOURS,
             TranscriberClient.serverError(402, """{"error":{"message":"x","code":"hours_used"}}""", "x", "m"))
     }
+
+    private fun target(recordingId: String? = null, viaServer: Boolean = true) = TranscriberClient.Target(
+        apiKey = "k", model = "microsoft/mai-transcribe-2", verbatim = true, language = "auto",
+        deviceId = if (viaServer) "a".repeat(64) else null, deviceToken = "t", accessCode = null, recordingId = recordingId)
+
+    @Test fun `sends the recording ID to Word for Word's server, and to no one else`() {
+        assertEquals("5b0f2f9e-6b64-4f47-9f1c-0f2a7a0e6d41",
+            TranscriberClient.recordingHeader(target("5b0f2f9e-6b64-4f47-9f1c-0f2a7a0e6d41")))
+        assertNull(TranscriberClient.recordingHeader(target()))
+        // OpenRouter (the person's own key) has no use for it: no header goes there.
+        assertNull(TranscriberClient.recordingHeader(target("5b0f2f9e-6b64-4f47-9f1c-0f2a7a0e6d41", viaServer = false)))
+    }
+
+    @Test fun `keeps the recording ID on every try at it`() {
+        val id = "5b0f2f9e-6b64-4f47-9f1c-0f2a7a0e6d41"
+        val t = target(id)
+        // The whole file again, the backup model, and a fresh device token all name the same recording.
+        assertEquals(id, t.withModel("openai/gpt-transcribe").withLanguage("en").withToken("new").recordingId)
+        assertEquals(id, t.withRecording(id).recordingId)
+    }
+
+    @Test fun `retries the whole file buffered when the transport refused the upload`() {
+        // 411 Length Required: the body streamed in pieces (no length up front) wasn't accepted.
+        assertEquals(TranscriberClient.Retry.BUFFERED_OGG,
+            TranscriberClient.retryFor(TranscriberClient.Result(null, "x", 411), streamed = true, rawSent = true))
+        // A proxy or a server that stopped taking raw Ogg.
+        for (code in listOf(405, 415, 501)) {
+            assertEquals(TranscriberClient.Retry.BUFFERED_OGG,
+                TranscriberClient.retryFor(TranscriberClient.Result(null, "x", code), streamed = false, rawSent = true))
+        }
+        // The server rolled back to the one before raw Ogg: its answer says the body isn't JSON.
+        assertEquals(TranscriberClient.Retry.BUFFERED_OGG,
+            TranscriberClient.retryFor(TranscriberClient.Result(null, "x", 400, detail = "The request isn't valid JSON."),
+                streamed = true, rawSent = true))
+        // The connection dropped while recording (no HTTP answer at all).
+        assertEquals(TranscriberClient.Retry.BUFFERED_OGG,
+            TranscriberClient.retryFor(TranscriberClient.Result(null, "x", null), streamed = true, rawSent = true))
+        // The model heard the Ogg and refused the audio: WAV, not a third Ogg try.
+        assertEquals(TranscriberClient.Retry.WAV,
+            TranscriberClient.retryFor(TranscriberClient.Result(null, "x", 400), streamed = false, rawSent = false))
+        // Nothing to try again: too many requests, no time left, or a body past the limit.
+        for (code in listOf(402, 413, 429, 503)) {
+            assertEquals(TranscriberClient.Retry.NONE,
+                TranscriberClient.retryFor(TranscriberClient.Result(null, "x", code), streamed = false, rawSent = false))
+        }
+        // The same answer after a buffered retry (streamed is false, raw is off) changes nothing.
+        assertEquals(TranscriberClient.Retry.NONE,
+            TranscriberClient.retryFor(TranscriberClient.Result(null, "x", 411), streamed = false, rawSent = false))
+    }
 }

@@ -14,7 +14,9 @@ import java.net.Proxy
  * answered in 0.5 s). Sent as the "upload_timing" usage event: only durations, sizes and
  * whether the connection was reused. Never the audio, the words or the key.
  */
-class UploadTiming(private val via: String, private val model: String, private val format: String) : EventListener() {
+class UploadTiming(private val via: String, private val model: String, private val format: String,
+                   /** Sent while recording (TranscriberClient.Upload): send_ms then spans the recording. */
+                   private val streamed: Boolean = false) : EventListener() {
     private fun now() = System.nanoTime()
     private val start = now()
     private var dnsStart = 0L; private var dnsMs = -1L
@@ -43,7 +45,7 @@ class UploadTiming(private val via: String, private val model: String, private v
 
     private fun report(error: IOException?) {
         Analytics.track("upload_timing", mapOf(
-            "via" to via, "model" to model, "format" to format,
+            "via" to via, "model" to model, "format" to format, "streamed" to streamed,
             "total_ms" to ms(start),
             "dns_ms" to dnsMs,
             "connect_ms" to connectMs,

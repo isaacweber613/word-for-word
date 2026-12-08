@@ -66,31 +66,37 @@ class AfterStopSpeedTest {
                 putString("device_token", "0".repeat(64))
             }.commit()
 
-            val stream = OggOpus.Stream.start()!!
+            // The whole recording in one request with a length, as this server reads it; uploading
+            // while recording and trimming pauses are timed by the latency bench (bench/README.md).
+            CloudTranscription.uploadWhileRecording = false
+            CloudTranscription.trimPauses = false
             CloudTranscription.warm(context)
-            val pcm = record(stream)
-            coldMs = ms { stream.finish() }
+            val take = CloudTranscription.begin(context)
+            val pcm = record(take::write)
+            coldMs = ms { take.stream!!.finish() }
             // finish() again returns the same file at once, so this times only the rest of the path.
-            val restMs = dictate(stream, pcm)
+            val restMs = dictate(take, pcm)
             report("Cold (first time in this process): compression %.1f ms, then %.1f ms more to upload start".format(coldMs, restMs))
         }
 
         @AfterClass @JvmStatic fun stopServer() {
             server.close()
+            CloudTranscription.uploadWhileRecording = true
+            CloudTranscription.trimPauses = true
             TranscriberClient.serverUrl = BuildConfig.SERVICE_URL + "/v1/transcriptions"
             TranscriberClient.openRouterUrl = "https://openrouter.ai/api/v1/audio/transcriptions"
         }
 
         /**
-         * The stop, as stopAndTranscribe and transcribeApi run it: WavWriter, then
-         * CloudTranscription.run with the stream. Returns ms from the stop to the upload's first
+         * The stop, as stopAndTranscribe and transcribeApi run it:
+         * CloudTranscription.send with the take. Returns ms from the stop to the upload's first
          * byte reaching [server], and checks the upload and the answer.
          */
-        fun dictate(stream: OggOpus.Stream, pcm: ByteArray): Double {
+        fun dictate(take: CloudTranscription.Take, pcm: ByteArray): Double {
             val done = CountDownLatch(1)
             var outcome: CloudTranscription.Outcome? = null
             val stoppedAt = System.nanoTime()
-            CloudTranscription.run(context, WavWriter.encode(pcm), stream) { outcome = it; done.countDown() }
+            CloudTranscription.send(context, pcm, take) { outcome = it; done.countDown() }
             assertTrue("no answer", done.await(30, TimeUnit.SECONDS))
             assertEquals("Hi Sarah.", outcome?.text)
             val audio = JSONObject(server.postBody!!).getJSONObject("input_audio")
@@ -104,7 +110,7 @@ class AfterStopSpeedTest {
          * Plays the clip into [stream] as the microphone would: pieces of AudioRecord's minimum
          * buffer, each handed over when it would have finished recording. Returns the PCM.
          */
-        fun record(stream: OggOpus.Stream): ByteArray {
+        fun record(write: (ByteArray, Int) -> Unit): ByteArray {
             val piece = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             val start = System.nanoTime()
             var at = 0
@@ -112,7 +118,7 @@ class AfterStopSpeedTest {
                 val n = minOf(piece, clip.size - at)
                 val due = start + (at + n) * 1_000_000_000L / 32000
                 while (System.nanoTime() < due) LockSupport.parkNanos(due - System.nanoTime())
-                stream.write(clip.copyOfRange(at, at + n), n)
+                write(clip.copyOfRange(at, at + n), n)
                 at += n
             }
             return clip
@@ -172,7 +178,7 @@ class AfterStopSpeedTest {
     /** OggOpus.Stream, exactly as the recorder uses it: only finish() runs after the stop. */
     @Test fun compressingAfterTheStopTakesUnder50ms() {
         val stream = OggOpus.Stream.start()!!
-        val pcm = record(stream)
+        val pcm = record(stream::write)
         var ogg: ByteArray? = null
         val warmMs = ms { ogg = stream.finish() }
         report("Warm after-stop compression: %.1f ms (cold %.1f ms), %d bytes Ogg from %d bytes WAV"
@@ -187,7 +193,7 @@ class AfterStopSpeedTest {
 
     /**
      * The dictation path after the stop, as WhisperAccessibilityService.transcribeApi runs it:
-     * WavWriter, CloudTranscription.run with the stream, the request body, and OkHttp starting the
+     * CloudTranscription.send with the take, the request body, and OkHttp starting the
      * upload to a server on the phone ([FakeServer]). Timed to the request's first byte reaching
      * the server: everything before it is the phone's work; the body's trip after it is the
      * network's. Catches any change that compresses the whole recording after the stop again,
@@ -195,10 +201,10 @@ class AfterStopSpeedTest {
      */
     @Test fun stopToUploadStartTakesUnder50ms() {
         // Recording starts: compress while recording and open the connection (startRecording).
-        val stream = OggOpus.Stream.start()!!
         CloudTranscription.warm(context)
-        val pcm = record(stream)
-        val stopToSentMs = dictate(stream, pcm)
+        val take = CloudTranscription.begin(context)
+        val pcm = record(take::write)
+        val stopToSentMs = dictate(take, pcm)
         report("Warm stop to upload started: %.1f ms".format(stopToSentMs))
         assertTrue("stop to upload started took %.1f ms, limit %.0f ms".format(stopToSentMs, LIMIT_MS), stopToSentMs < LIMIT_MS)
     }

@@ -25,6 +25,13 @@ object CloudTranscription {
 
     private fun prefs(context: Context) = context.getSharedPreferences("phonewhisper", Context.MODE_PRIVATE)
 
+    private val builtIn = TranscriberClient.CLOUD_MODELS.map { it.id }.toSet()
+
+    // Switches for the latency bench (bench/README.md), to measure each change on its own.
+    @Volatile internal var trimPauses = true
+    @Volatile internal var uploadWhileRecording = true
+    @Volatile internal var bitRate = OggOpus.BIT_RATE
+
     /** False when there is no OpenRouter key and this build has no free minutes. */
     fun ready(context: Context) =
         !prefs(context).getString("api_key", "").isNullOrBlank() || FreeMinutes.inUse(context)
@@ -40,11 +47,8 @@ object CloudTranscription {
         FreeMinutes.registerSoon(context)
     }
 
-    /**
-     * [wav] is 16 kHz, 16-bit mono, as WavWriter makes it. [stream] has the same audio already
-     * compressed while recording; without it the recording is compressed here.
-     */
-    fun run(context: Context, wav: ByteArray, stream: OggOpus.Stream? = null, callback: (Outcome) -> Unit) {
+    /** Where a recording goes and with which settings, from the app's settings now. */
+    private fun targetFor(context: Context): TranscriberClient.Target {
         val p = prefs(context)
         val apiKey = p.getString("api_key", "") ?: ""
         // With no key entered, the Play build (free minutes) or any build with an access code uses Word for Word's server.
@@ -57,30 +61,133 @@ object CloudTranscription {
         // With Yiddish picked, Yiddish audio goes to the Yiddish model; anything else lets the model guess.
         // Builds without Yiddish takes send Yiddish to the cloud model like any language (YiddishServer.available).
         val language = (p.getString("language", "auto") ?: "auto").let { if (it == "yi" && YiddishServer.available(p)) "auto" else it }
-        // Audio length to a tenth of a second (32,000 bytes a second after the 44-byte header), for usage stats.
-        val seconds = Math.round((wav.size - 44) / 3200.0) / 10.0
+        return TranscriberClient.Target(apiKey, model, verbatim, language, deviceId, null, accessCode)
+    }
+
+    /**
+     * One dictation while it is being recorded (Isaac, 2026-12-07: "I want Word for Word to feel
+     * instant"). Everything that used to wait for the stop happens while the person talks:
+     *
+     * - Long pauses are cut down to the quiet Silero keeps around speech (SpeechGate), so less
+     *   audio is compressed, uploaded and transcribed. Until its weights are downloaded (once, in
+     *   the background, 1.2 MB) a take is sent whole.
+     * - The audio is compressed to Ogg Opus as it comes (OggOpus.Stream).
+     * - The upload starts with the first Ogg page and each page follows as it's made
+     *   (TranscriberClient.Upload), so at the stop only the last page is left to send.
+     *
+     * The settings are read when the take starts. [write] each piece from the microphone; then
+     * [send] it, or [cancel] it.
+     */
+    class Take internal constructor(context: Context) {
+        private val app = context.applicationContext
+        internal val target: TranscriberClient.Target
+        internal val stream: OggOpus.Stream?
+        @Volatile internal var upload: TranscriberClient.Upload? = null
+        @Volatile private var canceled = false
+
+        init {
+            val t = targetFor(app)
+            // The app's own name for this recording, on every try at it (the upload while recording, the
+            // whole file sent again, the backup model), so Word for Word's server counts it once.
+            target = (if (t.viaServer) t.withToken(FreeMinutes.deviceToken(app)) else t)
+                .withRecording(java.util.UUID.randomUUID().toString())
+            // Sent while recording only as Ogg to a built-in model, and once the phone has its
+            // device token (the first recording on a phone waits for Google Play the usual way).
+            val needsToken = target.viaServer && FreeMinutes.available && !BuildConfig.DEBUG && target.deviceToken == null
+            val live = uploadWhileRecording && ready(app) && target.model in builtIn && !needsToken
+            // The weights are read on the stream's thread the first time, not here on the main thread;
+            // if they can't be read, every frame counts as speech and the take goes whole.
+            // Trimming a whole recording is conservative (SpeechGate.TRIM_PAUSE_FRAMES, TRIM_PAD_FRAMES):
+            // only a clear pause is cut, with a generous margin, so a quiet syllable is never lost.
+            val gate = if (!trimPauses) null else if (SileroVad.downloaded(app)) {
+                val vad by lazy { SileroVad.weights(app)?.let { SileroVad(it) } }
+                SpeechGate(minSpeechFrames = 1, pauseFrames = SpeechGate.TRIM_PAUSE_FRAMES,
+                    padFrames = SpeechGate.TRIM_PAD_FRAMES) { vad?.probability(it) ?: 1f }
+            } else { SileroVad.downloadSoon(app); null }
+            stream = OggOpus.Stream.start(bitRate, gate, pages = if (live) ::page else null)
+        }
+
+        /** Each Ogg page as it's made, on the stream's thread: the first one starts the upload. */
+        private fun page(bytes: ByteArray) {
+            synchronized(this) {
+                if (canceled) return
+                (upload ?: TranscriberClient.Upload(target).also { upload = it }).write(bytes)
+            }
+        }
+
+        fun write(pcm: ByteArray, n: Int) { stream?.write(pcm, n) }
+
+        /** Throws the take away: nothing more is compressed, and an upload already started is dropped unfinished. */
+        fun cancel() {
+            synchronized(this) { canceled = true }
+            stream?.cancel()
+            upload?.cancel()
+        }
+    }
+
+    /** Starts a dictation take (see [Take]). */
+    fun begin(context: Context) = Take(context)
+
+    /**
+     * Transcribes a recording made with [take] (null for one made without, like after the Yiddish
+     * PC was off). [pcm] is all of it, 16 kHz, 16-bit mono with no header; it goes as WAV only if
+     * the Ogg can't be used.
+     */
+    fun send(context: Context, pcm: ByteArray, take: Take?, callback: (Outcome) -> Unit) =
+        run(context, pcm.size, { WavWriter.encode(pcm) }, take, callback)
+
+    /** [wav] is 16 kHz, 16-bit mono, as WavWriter makes it; compressed here before it's sent. */
+    fun run(context: Context, wav: ByteArray, callback: (Outcome) -> Unit) =
+        run(context, wav.size - 44, { wav }, null, callback)
+
+    private fun run(context: Context, pcmBytes: Int, wavOf: () -> ByteArray, take: Take?, callback: (Outcome) -> Unit) {
+        // A recording made without a take (a shared file, or after the Yiddish PC was off) gets its own name too.
+        var target = take?.target ?: targetFor(context).withRecording(java.util.UUID.randomUUID().toString())
+        val model = target.model
+        val deviceId = target.deviceId
+        // Audio length to a tenth of a second (32,000 bytes a second), for usage stats.
+        val seconds = Math.round(pcmBytes / 3200.0) / 10.0
+        val wav by lazy(wavOf)
 
         // Built-in models take the much smaller Ogg Opus (see OggOpus); custom model IDs get WAV.
-        // If a model refuses the Ogg audio (HTTP 400), the same recording goes again as WAV.
-        val builtIn = TranscriberClient.CLOUD_MODELS.map { it.id }.toSet()
+        // A model that refuses the Ogg audio (HTTP 400) gets the same recording as WAV.
         var ogg: ByteArray? = null
         var compressMs = 0L
-        var deviceToken: String? = null
+        var sentSeconds = seconds
+        // The upload made while recording: the first try at the picked model, once.
+        var streamed: TranscriberClient.Upload? = null
         fun sendWav(m: String, cb: (TranscriberClient.Result) -> Unit) =
-            TranscriberClient.transcribe(wav, apiKey, m, verbatim, language, deviceId, "wav", deviceToken, accessCode, cb)
+            TranscriberClient.transcribe(target.withModel(m), wav, "wav", cb)
         fun send(m: String, cb: (TranscriberClient.Result) -> Unit) {
             val small = ogg
             if (small == null || m !in builtIn) return sendWav(m, cb)
-            TranscriberClient.transcribe(small, apiKey, m, verbatim, language, deviceId, "ogg", deviceToken, accessCode) { r ->
-                if (r.code == 400) { Log.i(TAG, "$m refused Ogg audio; sending WAV"); sendWav(m, cb) } else cb(r)
+            // [buffered] counts the tries with the whole file in hand (raw Ogg while the server takes it, else JSON): a
+            // second one only when the first was raw and the server turned out not to take it.
+            fun attempt(r: TranscriberClient.Result, buffered: Int) {
+                when (r.retry) {
+                    // The model refused the Ogg audio.
+                    TranscriberClient.Retry.WAV -> { Log.i(TAG, "$m refused Ogg audio; sending WAV"); sendWav(m, cb) }
+                    // The upload sent while recording was refused shape-wise (411 Length Required, a server that no
+                    // longer takes raw Ogg, a dropped connection): the same recording goes again, buffered, small.
+                    TranscriberClient.Retry.BUFFERED_OGG -> if (buffered >= 2) cb(r) else {
+                        Log.i(TAG, "The upload sent while recording failed (${r.code ?: "no answer"}); sending it again")
+                        TranscriberClient.transcribe(target.withModel(m), small, "ogg") { attempt(it, buffered + 1) }
+                    }
+                    TranscriberClient.Retry.NONE -> cb(r)
+                }
             }
+            val first = streamed?.takeIf { m == model }
+            streamed = null
+            if (first == null) return TranscriberClient.transcribe(target.withModel(m), small, "ogg") { attempt(it, 0) }
+            first.result { attempt(it, 0) }
         }
 
         fun done(text: String, used: String, picked: String = model) {
             Analytics.track("transcribed", mapOf("model" to used, "seconds" to seconds,
                 "backup_model" to (used != picked), "free_minutes" to (deviceId != null),
-                // How long the phone took to shrink the recording before uploading it.
-                "compress_ms" to compressMs))
+                // How long the phone took to shrink the recording after the stop, and how much of it
+                // went (the rest was long pauses cut down).
+                "compress_ms" to compressMs, "sent_seconds" to sentSeconds))
             callback(Outcome(text, used, picked.takeIf { it != used }, null))
         }
 
@@ -92,8 +199,9 @@ object CloudTranscription {
             if (result.errorCode == "device_unverified" && !retried) {
                 // The server no longer takes this phone's device token: ask Google Play again, once.
                 thread {
-                    deviceToken = FreeMinutes.register(context, again = true)
-                    if (deviceToken != null) send(model) { viaServer(it, true) } else callback(Outcome(null, model, null, result))
+                    val token = FreeMinutes.register(context, again = true)
+                    target = target.withToken(token)
+                    if (token != null) send(model) { viaServer(it, true) } else callback(Outcome(null, model, null, result))
                 }
             } else if (!result.text.isNullOrBlank()) {
                 FreeMinutes.remember(context, out = false)
@@ -112,15 +220,21 @@ object CloudTranscription {
             }
         }
 
-        // Compressing takes a moment, so it runs off the main thread; replies already come on OkHttp's.
+        // Finishing the Ogg takes a moment, so it runs off the main thread; replies already come on OkHttp's.
         thread {
             val t = System.nanoTime()
-            ogg = stream?.finish() ?: OggOpus.encode(wav)
+            val stream = take?.stream
+            // A take's stream already has everything but the last moments. It has nothing when its
+            // gate heard no speech at all: the whole recording then goes as WAV, so a word Silero
+            // missed still reaches the model.
+            ogg = if (stream != null) stream.finish() else OggOpus.encode(wav, bitRate)
             compressMs = (System.nanoTime() - t) / 1_000_000
-            Log.i(TAG, "Compressed ${wav.size} bytes to ${ogg?.size ?: 0} in $compressMs ms")
+            if (stream != null && ogg != null) sentSeconds = Math.round(stream.samplesKept / 1600.0) / 10.0
+            take?.upload?.let { up -> ogg?.let { up.finish(it); streamed = up } ?: up.cancel() }
+            Log.i(TAG, "Compressed $pcmBytes bytes to ${ogg?.size ?: 0} in $compressMs ms (${sentSeconds} s of $seconds s sent)")
             if (deviceId != null) {
                 // Usually saved long ago; only the first recording on a phone waits for Google Play here.
-                deviceToken = FreeMinutes.register(context)
+                if (target.deviceToken == null) target = target.withToken(FreeMinutes.register(context))
                 send(model) { viaServer(it, false) }
                 return@thread
             }

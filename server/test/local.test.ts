@@ -5,7 +5,8 @@
 import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { d1Store } from "../src/store";
-import { deviceId, deviceToken, oggOpus, phone, recording, recordingOf, startLocal, wav, withSyncs, type LocalServer } from "./local-run";
+import { deviceId, deviceToken, oggOpus, phone, recording, recordingOf, schemaStatements, startLocal, wav, withSyncs,
+  type LocalServer } from "./local-run";
 
 const month = () => new Date().toISOString().slice(0, 7);
 const DAY = 24 * 3600_000;
@@ -567,9 +568,70 @@ describe("a local run of the server", () => {
         const used = () => server.db.prepare("SELECT seconds FROM usage WHERE device = ?").bind(d).first<{ seconds: number }>().then((r) => r!.seconds);
         expect(await server.eventually(used, close(10))).toBeCloseTo(10, 6);   // what the stand-in measured, in place of 30
       } finally {
-        const schema = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
-        for (const s of schema.match(/CREATE (TABLE|INDEX) IF NOT EXISTS recording_holds[^;]+/g)!) await server.db.prepare(s).run();
+        // Its table and both its indexes (schema.sql), as the deploy's migration makes them.
+        for (const s of schemaStatements().filter((s) => s.includes("recording_holds"))) await server.db.prepare(s).run();
       }
+    });
+  });
+
+  describe("a recording sent again (X-Recording-Id)", () => {
+    // Review 2026-12-07: the upload sent while recording dropped after the server had answered, and the app sent the
+    // whole file again; each try held and counted the same recording, so the phone paid twice for one dictation.
+    const rid = "5b0f2f9e-6b64-4f47-9f1c-0f2a7a0e6d41";
+    const usage = (d: string) => server.db.prepare("SELECT seconds FROM usage WHERE device = ? AND month = ?").bind(d, month())
+      .first<{ seconds: number }>().then((r) => r?.seconds ?? 0);
+    const named = (d: string) => ({ ...phone(d), "X-Recording-Id": rid });
+
+    it("holds and counts it once when the whole file follows a dropped streaming upload", async () => {
+      const d = deviceId(66);
+      let go!: () => void;
+      const gate = new Promise<void>((r) => { go = r; });
+      server.stand.openrouter = async () => { await gate; return Response.json({ text: "hi", usage: { seconds: 30, cost: 30 * 0.1 / 3600 } }); };
+      // The streaming try, still at OpenRouter when the phone gives up on its answer and sends the whole file again.
+      const first = server.fetch("/v1/transcriptions", { method: "POST", headers: named(d), body: recording(30) });
+      await server.eventually(async () => openrouterCalls().length, (c) => c >= 1);
+      const second = server.fetch("/v1/transcriptions", { method: "POST", headers: named(d), body: recording(30) });
+      await server.eventually(async () => openrouterCalls().length, (c) => c >= 2);
+      go();
+      expect((await first).status).toBe(200);
+      expect((await second).status).toBe(200);
+      expect(openrouterCalls()).toHaveLength(2);   // both were typed; only one is charged
+      expect(await server.eventually(() => usage(d), (s) => Math.abs(s - 30) < 1e-6)).toBeCloseTo(30, 6);
+      const rows = await server.db.prepare("SELECT state, charged FROM recording_holds WHERE device = ?").bind(d).all<{ state: string; charged: number }>();
+      expect(rows.results).toEqual([{ state: "settled", charged: 30 }]);
+    });
+
+    it("charges a retry after a try that typed nothing, once", async () => {
+      // The first try's model was busy: its hold came back and it counted nothing. The whole file sent again (the app's
+      // WAV fallback, or the backup model) counts once, and a third try then counts nothing.
+      const d = deviceId(68), headers = named(d);
+      server.stand.openrouter = async () => Response.json({ error: { message: "busy" } }, { status: 503 });
+      expect((await server.fetch("/v1/transcriptions", { method: "POST", headers, body: recording(20) })).status).toBe(503);
+      expect(await server.eventually(() => usage(d), (s) => s === 0)).toBe(0);
+      server.stand.openrouter = async () => Response.json({ text: "hi", usage: { seconds: 20, cost: 20 * 0.1 / 3600 } });
+      expect((await server.fetch("/v1/transcriptions", { method: "POST", headers, body: recording(20) })).status).toBe(200);
+      expect(await server.eventually(() => usage(d), (s) => Math.abs(s - 20) < 1e-6)).toBeCloseTo(20, 6);
+      expect((await server.fetch("/v1/transcriptions", { method: "POST", headers, body: recording(20) })).status).toBe(200);
+      await new Promise((r) => setTimeout(r, 200));
+      expect(await usage(d)).toBeCloseTo(20, 6);
+      server.calls.length = 0;
+    });
+
+    it("answers a retry it already counted without counting it again, then forgets it", async () => {
+      const d = deviceId(67), headers = named(d);
+      server.stand.openrouter = async () => Response.json({ text: "hi", usage: { seconds: 20, cost: 20 * 0.1 / 3600 } });
+      expect((await server.fetch("/v1/transcriptions", { method: "POST", headers, body: recording(20) })).status).toBe(200);
+      expect(await server.eventually(() => usage(d), (s) => Math.abs(s - 20) < 1e-6)).toBeCloseTo(20, 6);
+      expect((await server.fetch("/v1/transcriptions", { method: "POST", headers, body: recording(20) })).status).toBe(200);
+      await new Promise((r) => setTimeout(r, 200));
+      expect(await usage(d)).toBeCloseTo(20, 6);
+      expect(openrouterCalls()).toHaveLength(2);
+      // Older than any retry can be: the next request forgets it, and there is no row left.
+      await server.db.prepare("UPDATE recording_holds SET settled_at = settled_at - ? WHERE device = ?").bind(401_000, d).run();
+      await server.fetch("/v1/usage", { headers: phone(d) });
+      const left = await server.db.prepare("SELECT count(*) AS n FROM recording_holds WHERE device = ?").bind(d).first<{ n: number }>();
+      expect(left!.n).toBe(0);
+      server.calls.length = 0;
     });
   });
 

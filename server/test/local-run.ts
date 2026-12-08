@@ -28,7 +28,7 @@ function bundle(): string {
 }
 
 /** schema.sql as single statements, without its comments. */
-function schemaStatements(): string[] {
+export function schemaStatements(): string[] {
   return readFileSync(join(SERVER, "schema.sql"), "utf8").replace(/--[^\n]*/g, "").split(";")
     .map((s) => s.trim()).filter(Boolean);
 }

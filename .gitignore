@@ -10,3 +10,6 @@ keystore.properties
 *.jks
 .dev/
 *.aab
+bench/clips/
+bench/out/
+bench/*.log

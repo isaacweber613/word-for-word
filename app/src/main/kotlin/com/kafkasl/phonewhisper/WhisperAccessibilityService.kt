@@ -113,8 +113,8 @@ class WhisperAccessibilityService : AccessibilityService() {
     private var feedbackLayoutParams: WindowManager.LayoutParams? = null
     private var audioRecord: AudioRecord? = null
     private var pcmStream: ByteArrayOutputStream? = null
-    /** The same recording, compressed while it records (cloud takes only, see OggOpus.Stream). */
-    private var opusStream: OggOpus.Stream? = null
+    /** The same recording, trimmed, compressed and uploaded while it records (cloud takes only, see CloudTranscription.Take). */
+    private var dictation: CloudTranscription.Take? = null
 
     // "Live transcription" (PREF_LIVE): each piece is sent at a pause and typed in order.
     /** Cuts the take at pauses; null when the setting is off and for Yiddish takes. */
@@ -402,7 +402,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         audioRecord?.release()
         audioRecord = null
         pcmStream = null
-        opusStream?.cancel()
+        dictation?.cancel()
         consentDialog?.dismiss()
         instance = null
         handler.post { onStateChanged?.invoke() }
@@ -1006,11 +1006,11 @@ class WhisperAccessibilityService : AccessibilityService() {
         eleven = el
         draft = ""; draftOk = true
         piecesSent = 0; piecesTyped = 0; pieceAnswers.clear(); liveStopped = false; lastPiece = null
-        // Cloud takes compress while recording and open the upload connection now, so the text
-        // comes back sooner after the stop. Yiddish takes go to the PC as WAV.
-        val opus = if (yiddish || split != null || el != null) null else OggOpus.Stream.start()
-        opusStream = opus
+        // Cloud takes open the upload connection now, then trim, compress and upload while
+        // recording, so the text comes back sooner after the stop. Yiddish takes go to the PC as WAV.
         if (!yiddish && el == null) CloudTranscription.warm(this)
+        val cloud = if (yiddish || split != null || el != null) null else CloudTranscription.begin(this)
+        dictation = cloud
         Analytics.track("recording_started", mapOf("via" to via, "live" to (split != null || el != null),
             "engine" to if (el != null) "elevenlabs" else "openrouter"))
         yiddishTake = yiddish
@@ -1041,7 +1041,7 @@ class WhisperAccessibilityService : AccessibilityService() {
                     } else {
                         out.write(buf, 0, n)
                     }
-                    opus?.write(buf, n)
+                    cloud?.write(buf, n)
                     bars?.setLevel(levelOf(buf, n))
                 } else if (n < 0) {
                     // The microphone went away (a headset or Bluetooth mic disconnected, the audio system
@@ -1086,16 +1086,16 @@ class WhisperAccessibilityService : AccessibilityService() {
 
         val pcm = pcmStream?.toByteArray() ?: ByteArray(0)
         pcmStream = null
-        val opus = opusStream
-        opusStream = null
-        if (pcm.size < 32000 / 3) opus?.cancel()
+        val cloud = dictation
+        dictation = null
+        if (pcm.size < 32000 / 3) cloud?.cancel()
 
         if (pcm.isEmpty()) { reset("No audio was recorded. Check that the microphone isn't in use by another app."); return }
         // 16 kHz, 16-bit mono = 32,000 bytes per second
         if (pcm.size < 32000 / 3) { reset("Recording too short. Tap, speak, then tap again."); return }
 
         // This fork is cloud-only; on-phone models aren't shipped.
-        if (yiddishTake) transcribeYiddish(pcm) else transcribeApi(pcm, opus)
+        if (yiddishTake) transcribeYiddish(pcm) else transcribeApi(pcm, cloud)
     }
 
     /** The X while recording: stops the microphone and throws the recording away (Isaac, 2026-12-01). */
@@ -1112,8 +1112,8 @@ class WhisperAccessibilityService : AccessibilityService() {
         audioRecord?.release()
         audioRecord = null
         pcmStream = null
-        opusStream?.cancel()
-        opusStream = null
+        dictation?.cancel()
+        dictation = null
         stopPulse()
         buzz()
         Analytics.track("recording_canceled")
@@ -1314,10 +1314,10 @@ class WhisperAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** [opus] is the same recording compressed while it recorded, when there is one. */
-    private fun transcribeApi(pcm: ByteArray, opus: OggOpus.Stream? = null) {
-        if (!CloudTranscription.ready(this)) { opus?.cancel(); failWithRetry(pcm, CloudTranscription.NO_KEY); return }
-        CloudTranscription.run(this, WavWriter.encode(pcm), opus) { o ->
+    /** [cloud] is the same recording already trimmed, compressed and partly uploaded, when there is one. */
+    private fun transcribeApi(pcm: ByteArray, cloud: CloudTranscription.Take? = null) {
+        if (!CloudTranscription.ready(this)) { cloud?.cancel(); failWithRetry(pcm, CloudTranscription.NO_KEY); return }
+        CloudTranscription.send(this, pcm, cloud) { o ->
             if (o.text != null) {
                 o.notice?.let { showFeedback(it, 4000) }
                 handleTranscriptionResult(o.text, o.model, pcm)
