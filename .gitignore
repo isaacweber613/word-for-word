@@ -12,3 +12,4 @@ keystore.properties
 *.aab
 bench/clips/
 bench/out/
+bench/*.log

@@ -87,16 +87,22 @@ object CloudTranscription {
 
         init {
             val t = targetFor(app)
-            target = if (t.viaServer) t.withToken(FreeMinutes.deviceToken(app)) else t
+            // The app's own name for this recording, on every try at it (the upload while recording, the
+            // whole file sent again, the backup model), so Word for Word's server counts it once.
+            target = (if (t.viaServer) t.withToken(FreeMinutes.deviceToken(app)) else t)
+                .withRecording(java.util.UUID.randomUUID().toString())
             // Sent while recording only as Ogg to a built-in model, and once the phone has its
             // device token (the first recording on a phone waits for Google Play the usual way).
             val needsToken = target.viaServer && FreeMinutes.available && !BuildConfig.DEBUG && target.deviceToken == null
             val live = uploadWhileRecording && ready(app) && target.model in builtIn && !needsToken
             // The weights are read on the stream's thread the first time, not here on the main thread;
             // if they can't be read, every frame counts as speech and the take goes whole.
+            // Trimming a whole recording is conservative (SpeechGate.TRIM_PAUSE_FRAMES, TRIM_PAD_FRAMES):
+            // only a clear pause is cut, with a generous margin, so a quiet syllable is never lost.
             val gate = if (!trimPauses) null else if (SileroVad.downloaded(app)) {
                 val vad by lazy { SileroVad.weights(app)?.let { SileroVad(it) } }
-                SpeechGate(minSpeechFrames = 1) { vad?.probability(it) ?: 1f }
+                SpeechGate(minSpeechFrames = 1, pauseFrames = SpeechGate.TRIM_PAUSE_FRAMES,
+                    padFrames = SpeechGate.TRIM_PAD_FRAMES) { vad?.probability(it) ?: 1f }
             } else { SileroVad.downloadSoon(app); null }
             stream = OggOpus.Stream.start(bitRate, gate, pages = if (live) ::page else null)
         }
@@ -135,7 +141,8 @@ object CloudTranscription {
         run(context, wav.size - 44, { wav }, null, callback)
 
     private fun run(context: Context, pcmBytes: Int, wavOf: () -> ByteArray, take: Take?, callback: (Outcome) -> Unit) {
-        var target = take?.target ?: targetFor(context)
+        // A recording made without a take (a shared file, or after the Yiddish PC was off) gets its own name too.
+        var target = take?.target ?: targetFor(context).withRecording(java.util.UUID.randomUUID().toString())
         val model = target.model
         val deviceId = target.deviceId
         // Audio length to a tenth of a second (32,000 bytes a second), for usage stats.
@@ -143,7 +150,7 @@ object CloudTranscription {
         val wav by lazy(wavOf)
 
         // Built-in models take the much smaller Ogg Opus (see OggOpus); custom model IDs get WAV.
-        // If a model refuses the Ogg audio (HTTP 400), the same recording goes again as WAV.
+        // A model that refuses the Ogg audio (HTTP 400) gets the same recording as WAV.
         var ogg: ByteArray? = null
         var compressMs = 0L
         var sentSeconds = seconds
@@ -154,20 +161,25 @@ object CloudTranscription {
         fun send(m: String, cb: (TranscriberClient.Result) -> Unit) {
             val small = ogg
             if (small == null || m !in builtIn) return sendWav(m, cb)
-            val handle = { r: TranscriberClient.Result ->
-                if (r.code == 400) { Log.i(TAG, "$m refused Ogg audio; sending WAV"); sendWav(m, cb) } else cb(r)
+            // [buffered] counts the tries with the whole file in hand (raw Ogg while the server takes it, else JSON): a
+            // second one only when the first was raw and the server turned out not to take it.
+            fun attempt(r: TranscriberClient.Result, buffered: Int) {
+                when (r.retry) {
+                    // The model refused the Ogg audio.
+                    TranscriberClient.Retry.WAV -> { Log.i(TAG, "$m refused Ogg audio; sending WAV"); sendWav(m, cb) }
+                    // The upload sent while recording was refused shape-wise (411 Length Required, a server that no
+                    // longer takes raw Ogg, a dropped connection): the same recording goes again, buffered, small.
+                    TranscriberClient.Retry.BUFFERED_OGG -> if (buffered >= 2) cb(r) else {
+                        Log.i(TAG, "The upload sent while recording failed (${r.code ?: "no answer"}); sending it again")
+                        TranscriberClient.transcribe(target.withModel(m), small, "ogg") { attempt(it, buffered + 1) }
+                    }
+                    TranscriberClient.Retry.NONE -> cb(r)
+                }
             }
             val first = streamed?.takeIf { m == model }
             streamed = null
-            if (first == null) return TranscriberClient.transcribe(target.withModel(m), small, "ogg", handle)
-            first.result { r ->
-                // The connection held open while recording broke (a network change, a server that cut a
-                // long upload): the whole file again, the usual way.
-                if (r.streamFailed && r.code == null) {
-                    Log.i(TAG, "The upload sent while recording failed; sending the recording again")
-                    TranscriberClient.transcribe(target.withModel(m), small, "ogg", handle)
-                } else handle(r)
-            }
+            if (first == null) return TranscriberClient.transcribe(target.withModel(m), small, "ogg") { attempt(it, 0) }
+            first.result { attempt(it, 0) }
         }
 
         fun done(text: String, used: String, picked: String = model) {

@@ -59,16 +59,37 @@ export type Bucket = "grant" | "free" | "sub" | "credit";
 
 /**
  * A recording's hold while it is at OpenRouter (table recording_holds): [seconds] held on [bucket] for [device] in [month],
- * on [sub] or [grant] when it is theirs, made at [at] (ms). [id] is random.
+ * on [sub] or [grant] when it is theirs, made at [at] (ms). [id] is random. [recording] is the phone's own name for the
+ * recording (X-Recording-Id), so the same recording sent again holds and counts once; null for requests without one.
  */
 export interface Hold { id: string; device: string; month: string; bucket: Bucket; seconds: number; sub: Sub | null;
-                        grant: Grant | null; at: number }
+                        grant: Grant | null; at: number; recording?: string | null }
+
+/**
+ * How a recording's hold stands after [Store.claim]: "held" (this call holds it), "reused" (the same recording already
+ * holds it, or settled with nothing: settle with [hold], which is where it really is, and [charged] says what it already
+ * counted, null while it is still held), or "settled" (the same recording was already counted [seconds] of audio: send
+ * it, count nothing).
+ */
+export type Claim =
+  | { kind: "held"; hold: Hold }
+  | { kind: "reused"; hold: Hold; charged: number | null }
+  | { kind: "settled"; seconds: number };
 
 /** When holds made before then (ms) whose work never ended are given back (Store.account): Yiddish takes and recordings. */
 export interface StaleBefore { takes: number; recordings: number }
 
 /** D1's error for a table that isn't there yet (a table added by hand before a deploy, schema.sql). */
 export const noTable = (e: unknown) => /no such table/i.test(String((e as Error | null)?.message ?? e));
+/** D1's error for a column added by hand and not yet there (schema.sql, recording_holds). */
+export const noColumn = (e: unknown) => /no such column/i.test(String((e as Error | null)?.message ?? e));
+
+/**
+ * How long a settled recording's row is kept (ms), so the same recording sent again counts once (review 2026-12-07): the
+ * app waits 70 s for an answer and Cloudflare gives the work 30 s after the phone hangs up (RECORDING_RUNS_MS in
+ * index.ts), then the whole file sent again gets its own 70 s. Three of those runs leaves room for both uploads.
+ */
+export const RECORDING_REUSE_MS = 3 * 100_000;
 
 export interface Store {
   /**
@@ -79,13 +100,21 @@ export interface Store {
   /**
    * Holds [hold]'s seconds on its bucket for a recording about to be sent, only while what it used is still under [limit]
    * (null: no limit; bought hours: while any are left), in one statement, so calls at the same moment can't all pass on
-   * the same last second, and writes the hold's row in the same transaction. False when nothing is left. settle then
-   * counts it, or account gives it back once it is older than any request can run.
+   * the same last second, and writes the hold's row in the same transaction. With [hold].recording (the phone's own name
+   * for the recording), the same recording sent again (its upload while recording dropped, then the whole file) finds
+   * that row instead: "reused" while it is held, "settled" once it was counted, so it never holds or counts twice.
+   * settle then counts it, or account gives it back once it is older than any request can run.
    */
-  reserve(hold: Hold, limit: number | null): Promise<boolean>;
+  claim(hold: Hold, limit: number | null): Promise<Claim | null>;
   /**
-   * Counts [hold] [seconds] (what OpenRouter measured, 0 when no model typed it) in place of what it held, once, and deletes
-   * its row; a hold given back since (expired) is counted all of [seconds]. Bought hours can stay below zero, as in charge.
+   * The row of [device]'s recording named [recording] (held or settled), or null. A retry of a recording this server
+   * already holds or counted goes through even when nothing is left now: that recording's time was taken already.
+   */
+  claimed(device: string, recording: string): Promise<Claim | null>;
+  /**
+   * Counts [hold] [seconds] (what OpenRouter measured, 0 when no model typed it) in place of what it held, once; a hold
+   * given back since (expired) is counted all of [seconds]. A row the phone named stays [RECORDING_REUSE_MS] for the same
+   * recording sent again, and is then deleted with the others; bought hours can stay below zero, as in charge.
    */
   settle(hold: Hold, seconds: number): Promise<void>;
   /**
@@ -151,6 +180,10 @@ interface HeldOn { device: string; month: string; bucket: Bucket; grant_id: numb
 /** A row of yiddish_takes (schema.sql). */
 interface TakeRow extends HeldOn { take: string; held: number; charged: number | null; state: string; job: string | null }
 
+/** A row of recording_holds (schema.sql). */
+interface HoldRow extends HeldOn { id: string; held: number; charged: number | null; state: string; created_at: number;
+                                   recording: string | null }
+
 /** The two tables of holds: Yiddish takes by their Worker's id, recordings by their own. */
 type Holds = { table: "yiddish_takes"; key: "take" } | { table: "recording_holds"; key: "id" };
 const TAKES: Holds = { table: "yiddish_takes", key: "take" };
@@ -187,14 +220,15 @@ export function d1Store(db: D1Database): Store {
     db.prepare(`SELECT * FROM yiddish_takes WHERE ${where} = ?`).bind(value).first<TakeRow>();
   /**
    * For account's batch: gives back, once, what [device]'s holds in [h]'s table made before [before] (ms) still hold, on
-   * the counter each is held on, and marks them expired (settleTake and settle still count one whose result comes).
+   * the counter each is held on, and marks them expired (settleTake and settle still count one whose result comes). For
+   * recordings, also deletes the settled rows of recordings named by the phone that no retry can still mean.
    */
   const expire = (h: Holds, device: string, before: number) => {
     const stale = (bucket: string, cols = "1") => `SELECT ${cols} FROM ${h.table} WHERE device = ?1 AND state = 'held' ` +
       `AND created_at < ?2 AND bucket = '${bucket}'`;
     const sum = (bucket: string, match: string) => `(SELECT sum(held) FROM ${h.table} WHERE device = ?1 AND state = 'held' ` +
       `AND created_at < ?2 AND bucket = '${bucket}' AND ${match})`;
-    return [
+    const statements = [
       db.prepare(`UPDATE usage SET seconds = seconds - ${sum("free", "month = usage.month")} ` +
         `WHERE device = ?1 AND month IN (${stale("free", "month")})`),
       db.prepare(`UPDATE grant_usage SET seconds = seconds - ${sum("grant", "grant_id = grant_usage.grant_id AND month = grant_usage.month")} ` +
@@ -205,8 +239,14 @@ export function d1Store(db: D1Database): Store {
       db.prepare(`UPDATE credit SET seconds = seconds + ${sum("credit", "1")} WHERE device = ?1 AND EXISTS (${stale("credit")})`),
       db.prepare(`UPDATE ${h.table} SET state = 'expired' WHERE device = ?1 AND state = 'held' AND created_at < ?2`),
     ].map((s) => s.bind(device, before));
+    // A settled row of a recording the phone named is kept for the same recording sent again (RECORDING_REUSE_MS), then
+    // deleted here. Rows from before the phone named them (recording null) are kept as before, until their settle.
+    if (h.table === "recording_holds") statements.push(
+      db.prepare("DELETE FROM recording_holds WHERE device = ?1 AND state = 'settled' AND recording IS NOT NULL " +
+        "AND settled_at < ?2").bind(device, before - RECORDING_REUSE_MS));
+    return statements;
   };
-  /** The counter statement of a recording's hold (reserve), or null when [h] can't be held on its bucket. */
+  /** The counter statement of a recording's hold (claim), or null when [h] can't be held on its bucket. */
   const holdCounter = (h: Hold, limit: number | null) =>
     h.bucket === "free" ? db.prepare("INSERT INTO usage (device, month, seconds) VALUES (?1, ?2, ?3) ON CONFLICT (device, month) " +
       "DO UPDATE SET seconds = seconds + excluded.seconds WHERE usage.seconds < ?4").bind(h.device, h.month, h.seconds, limit)
@@ -232,6 +272,24 @@ export function d1Store(db: D1Database): Store {
       await db.prepare("UPDATE credit SET seconds = seconds - ? WHERE device = ?").bind(seconds, device).run();
     }
   };
+  /**
+   * The row of [device]'s recording named [recording], or null. Its counter placement (bucket, grant, subscription and
+   * month) is where its time really is, which a retry must use: the account may have changed since the first try.
+   */
+  const recordingRow = (device: string, recording: string) =>
+    db.prepare("SELECT id, device, month, bucket, grant_id, sub_token, sub_period, held, state, created_at, recording " +
+      "FROM recording_holds WHERE device = ? AND recording = ?").bind(device, recording).first<HoldRow>();
+  /** A row of recording_holds as a Hold; product and who are not needed to count it (settle). */
+  const holdOf = (r: HoldRow): Hold => ({ id: r.id, device: r.device, month: r.month, bucket: r.bucket, seconds: r.held,
+    sub: r.sub_token == null ? null : { token: r.sub_token, product: "", expiry: r.sub_period ?? 0, period: r.sub_period },
+    grant: r.grant_id == null ? null : { id: r.grant_id, who: "", seconds: null, used: 0, device: null },
+    at: r.created_at, recording: r.recording });
+  /**
+   * How a row found for the same recording stands: held (settle it), settled (counted something: send it, count
+   * nothing), or expired / settled with nothing (given back, or no model typed it: a late settle counts all of it, once).
+   */
+  const claimOf = (r: HoldRow): Claim => r.state === "settled" && (r.charged ?? 0) > 0
+    ? { kind: "settled", seconds: r.held } : { kind: "reused", hold: holdOf(r), charged: r.charged };
   return {
     async account(device, month, code, stale) {
       // One round trip for everything a recording needs, with the phone's expired holds given back first.
@@ -255,8 +313,9 @@ export function d1Store(db: D1Database): Store {
       try {
         results = (await db.batch([...expired, ...reads])).slice(expired.length);
       } catch (e) {
-        // A database without yiddish_takes or recording_holds yet (schema.sql, both added before the deploy) gives none back.
-        if (!expired.length || !noTable(e)) throw e;
+        // A database without yiddish_takes or recording_holds yet, or without the columns added to recording_holds
+        // (schema.sql, both added before the deploy) gives none back.
+        if (!expired.length || (!noTable(e) && !noColumn(e))) throw e;
         results = await db.batch(reads);
       }
       const [free, models, sub, credit, grant] = results;
@@ -269,38 +328,85 @@ export function d1Store(db: D1Database): Store {
         credit: (credit.results[0] as { seconds: number } | undefined)?.seconds ?? 0,
       };
     },
-    async reserve(h, limit) {
+    async claim(h, limit) {
       // An upsert whose update runs only under the limit: no row changes (meta.changes 0) once nothing is left. The hold's
       // row is written only when it held (changes() is the counter's), in one transaction.
-      const counter = holdCounter(h, limit);
-      if (!counter) return false;
-      const t = heldOn(h);
+      const holdOnce = async (withRecording: boolean): Promise<Claim | null> => {
+        const counter = holdCounter(h, limit);
+        if (!counter) return null;
+        const t = heldOn(h);
+        const row = withRecording
+          ? db.prepare("INSERT INTO recording_holds (id, device, recording, month, bucket, grant_id, sub_token, sub_period, " +
+            "held, state, created_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'held', ? WHERE changes() = 1")
+            .bind(h.id, t.device, h.recording ?? null, t.month, t.bucket, t.grant_id, t.sub_token, t.sub_period, h.seconds, h.at)
+          : db.prepare("INSERT INTO recording_holds (id, device, month, bucket, grant_id, sub_token, sub_period, held, state, " +
+            "created_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'held', ? WHERE changes() = 1")
+            .bind(h.id, t.device, t.month, t.bucket, t.grant_id, t.sub_token, t.sub_period, h.seconds, h.at);
+        try {
+          const [held] = await db.batch([counter, row]);
+          return (held.meta.changes ?? 0) > 0 ? { kind: "held", hold: h } : null;
+        } catch (e) {
+          if (withRecording && (noColumn(e) || noTable(e))) return holdOnce(false);
+          // Another request for the same recording claimed it at the same moment: its row (and its hold) is the one.
+          if (withRecording && /unique constraint/i.test(String((e as Error | null)?.message ?? e))) {
+            const prior = await recordingRow(h.device, h.recording!).catch(() => null);
+            if (prior) return claimOf(prior);
+          }
+          // A database without recording_holds yet (schema.sql): the hold alone, as before.
+          if (!noTable(e)) throw e;
+          const held = await counter.run();
+          return (held.meta.changes ?? 0) > 0 ? { kind: "held", hold: h } : null;
+        }
+      };
+      // The phone's own name for the recording: a retry of it finds the first try's row, held or counted, and never
+      // holds it twice (review 2026-12-07). A retry can't be longer than the hold the first try took, bar one second
+      // (see handle): a row that counted nothing may be, since the WAV fallback sends the untrimmed audio.
+      if (h.recording) {
+        let prior: HoldRow | null;
+        try {
+          prior = await recordingRow(h.device, h.recording);
+        } catch (e) {
+          if (!noColumn(e) && !noTable(e)) throw e;
+          return holdOnce(false);
+        }
+        if (prior) {
+          const uncharged = prior.state === "settled" && (prior.charged ?? 0) === 0;
+          if (!uncharged && h.seconds > prior.held + 1) return null;
+          return claimOf(prior);
+        }
+      }
+      return holdOnce(!!h.recording);
+    },
+    async claimed(device, recording) {
       try {
-        const [held] = await db.batch([counter,
-          db.prepare("INSERT INTO recording_holds (id, device, month, bucket, grant_id, sub_token, sub_period, held, state, created_at) " +
-            "SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'held', ? WHERE changes() = 1")
-            .bind(h.id, t.device, t.month, t.bucket, t.grant_id, t.sub_token, t.sub_period, h.seconds, h.at),
-        ]);
-        return (held.meta.changes ?? 0) > 0;
+        const row = await recordingRow(device, recording);
+        return row ? claimOf(row) : null;
       } catch (e) {
-        // A database without recording_holds yet (schema.sql): the hold alone, as before.
-        if (!noTable(e)) throw e;
-        return ((await counter.run()).meta.changes ?? 0) > 0;
+        // A database without recording_holds yet, or without the column (schema.sql): no row to find.
+        if (!noColumn(e) && !noTable(e)) throw e;
+        return null;
       }
     },
     async settle(h, seconds) {
-      // Held: what was typed in place of the hold. Expired (given back since, account): all of it. Then the row goes. One
-      // transaction, so a give-back just before it is seen, and a second call changes nothing.
-      const moved = (from: string) => db.prepare("UPDATE recording_holds SET state = 'settled', charged = ?1 WHERE id = ?2 AND state = ?3")
-        .bind(seconds, h.id, from);
+      // Held: what was typed in place of the hold. Expired (given back since, account): all of it. Settled with nothing
+      // (no model typed it, so the app tried again): all of what the retry measured. One transaction, so a give-back
+      // just before it is seen, and a second call changes nothing. A row of a recording the phone named stays for a
+      // retry (the same X-Recording-Id); the others go with the count.
+      const at = Date.now();
+      const moved = (from: string) => db.prepare("UPDATE recording_holds SET state = 'settled', charged = ?1, settled_at = ?2 " +
+        "WHERE id = ?3 AND state = ?4").bind(seconds, at, h.id, from);
+      // A retry after a try that counted nothing charges the one count, once: its row's charge is still 0.
+      const movedFree = db.prepare("UPDATE recording_holds SET state = 'settled', charged = ?1, settled_at = ?2 " +
+        "WHERE id = ?3 AND state = 'settled' AND charged = 0").bind(seconds, at, h.id);
       const t = heldOn(h);
       try {
         await db.batch([moved("held"), onCounter(RECORDINGS, h.id, t, "charged - held"),
           moved("expired"), onCounter(RECORDINGS, h.id, t, "charged"),
-          db.prepare("DELETE FROM recording_holds WHERE id = ? AND state = 'settled'").bind(h.id)]);
+          movedFree, onCounter(RECORDINGS, h.id, t, "charged"),
+          db.prepare("DELETE FROM recording_holds WHERE id = ? AND state = 'settled' AND recording IS NULL").bind(h.id)]);
       } catch (e) {
-        // A database without recording_holds yet: as before.
-        if (!noTable(e)) throw e;
+        // A database without recording_holds yet, or without the columns added to it (schema.sql): as before.
+        if (!noTable(e) && !noColumn(e)) throw e;
         if (seconds !== h.seconds) await charge(h.device, h.month, h.bucket, seconds - h.seconds, h.sub, h.grant);
       }
     },

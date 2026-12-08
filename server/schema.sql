@@ -117,10 +117,16 @@ CREATE INDEX IF NOT EXISTS yiddish_takes_device ON yiddish_takes (device, state)
 
 -- Each recording's hold while it is at OpenRouter (review, 2026-11-25), under a random id: before the recording is sent,
 -- held plan seconds are added to bucket's counter (as in yiddish_takes). Once OpenRouter has answered, charged (what it
--- measured, or 0 when no model typed it) replaces held and the row is deleted. state: held, or expired (held longer than
--- any request can run, the app's 70 s wait and Cloudflare's 30 s after the phone hangs up: held given back on the phone's
--- next request, and charged all of it if the answer still comes). Added 2026-11-25: run this CREATE TABLE and its index on
--- the live D1 before the deploy. Without the table, recordings are held and counted as before.
+-- measured, or 0 when no model typed it) replaces held. state: held, settled (counted; kept for RECORDING_REUSE_MS when
+-- the phone named the recording, so sending it again counts once, then deleted), or expired (held longer than any request
+-- can run, the app's 70 s wait and Cloudflare's 30 s after the phone hangs up: held given back on the phone's next request,
+-- and charged all of it if the answer still comes). Added 2026-11-25: run this CREATE TABLE and its index on the live D1
+-- before the deploy. Without the table, recordings are held and counted as before.
+-- Added 2026-12-07 (review of the upload while recording): the phone's own name for the recording, so its upload that
+-- dropped and the whole file sent again hold and count once. Run these on the live D1 before the deploy:
+--   ALTER TABLE recording_holds ADD COLUMN recording TEXT;
+--   ALTER TABLE recording_holds ADD COLUMN settled_at INTEGER;
+--   CREATE UNIQUE INDEX IF NOT EXISTS recording_holds_recording ON recording_holds (device, recording);
 CREATE TABLE IF NOT EXISTS recording_holds (
   id TEXT PRIMARY KEY,
   device TEXT NOT NULL,
@@ -132,9 +138,15 @@ CREATE TABLE IF NOT EXISTS recording_holds (
   held REAL NOT NULL,
   charged REAL,
   state TEXT NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  -- The phone's X-Recording-Id (null for requests from before 2026-12-07), and when it settled (ms; null while held).
+  recording TEXT,
+  settled_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS recording_holds_device ON recording_holds (device, state);
+-- One row per phone per recording: a retry finds the hold (or the count) the first try made. SQLite allows many nulls,
+-- so the rows of recordings from before this change are unchanged.
+CREATE UNIQUE INDEX IF NOT EXISTS recording_holds_recording ON recording_holds (device, recording);
 
 -- Phones Google Play doesn't vouch for (Isaac, 2026-11-24: "a page where i can see phone's that fail the
 -- check and i can click a button to give them 30 minutes a month"). The app reports a failed check with

@@ -19,12 +19,12 @@ silencedetect at -45 dB): trimming kept all of it.
 Cold start (Play release build, debug-signed, 15 runs of `am start -S -W` after 3 warm-ups, fresh
 install): median 595 ms (547 to 700). This branch doesn't touch startup code (MainActivity,
 WordForWordApp), so this is also today's cold start; it was not measured on `main` separately.
-APK 2,749,606 bytes.
+APK 2,749,606 bytes. (The script that ran that, `bench/cold-start.sh`, was removed: it uninstalled the
+app, which is too easy to run against a phone. The numbers stand as measured.)
 
 Commands:
 
 ```
 bench/run.sh baseline-typical clip10s:5,clip60s:3,clip300s:2               # on main
 bench/run.sh after-typical clip10s:5,clip60s:3,clip300s:2 --accept-binary  # on this branch
-bench/cold-start.sh after 15
 ```

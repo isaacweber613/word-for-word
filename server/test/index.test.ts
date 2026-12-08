@@ -27,8 +27,9 @@ function memoryStore(init: Partial<{ free: number; models: Models; sub: Sub | nu
     // Plan seconds per paid month (subscription_usage), keyed like the D1 store.
     usage: new Map<number, number>(init.sub ? [[init.sub.period ?? init.sub.expiry, init.subUsed ?? 0]] : []),
     failed: new Map<string, FailedCheck & { count: number }>(),
-    // Holds already counted (settle counts each once, as in D1).
+    // Holds already counted (settle counts each once, as in D1), and the rows recordings are claimed under.
     settled: new Set<string>(),
+    holds: new Map<string, { hold: Hold; state: "held" | "settled"; charged: number }>(),
   };
   const store: Store = {
     async account(d, _m, code): Promise<Account> {
@@ -36,26 +37,54 @@ function memoryStore(init: Partial<{ free: number; models: Models; sub: Sub | nu
         ? { id: 1, who: s.grant.who, seconds: s.grant.seconds, used: s.grant.used, device: s.grant.device ?? null } : null;
       return { freeUsed: s.free, grant: g, models: s.models, sub: s.sub ? { ...s.sub, used: s.usage.get(s.sub.period ?? s.sub.expiry) ?? 0 } : null, credit: s.credit };
     },
-    async reserve(h: Hold, limit) {
+    async claim(h: Hold, limit) {
+      // The same recording sent again finds its row (as D1 does), and is never held twice.
+      const named = h.recording ? h.device + "/" + h.recording : null;
+      const prior = named ? s.holds.get(named) : null;
+      if (prior) return prior.state === "settled" && prior.charged > 0
+        ? { kind: "settled" as const, seconds: prior.hold.seconds }
+        : { kind: "reused" as const, hold: prior.hold, charged: prior.charged };
       const { bucket, seconds, sub } = h;
       if (bucket === "grant") {
-        if (!s.grant || (limit != null && s.grant.used >= limit)) return false;
+        if (!s.grant || (limit != null && s.grant.used >= limit)) return null;
         s.grant.used += seconds;
       } else if (bucket === "free") {
-        if (s.free >= limit!) return false;
+        if (s.free >= limit!) return null;
         s.free += seconds;
       } else if (bucket === "sub") {
         const k = sub!.period ?? sub!.expiry;
-        if ((s.usage.get(k) ?? 0) >= limit!) return false;
+        if ((s.usage.get(k) ?? 0) >= limit!) return null;
         s.usage.set(k, (s.usage.get(k) ?? 0) + seconds);
         s.subUsed += seconds;
       } else {
-        if (!(s.credit > 0)) return false;
+        if (!(s.credit > 0)) return null;
         s.credit -= seconds; // may go below zero while held, as in D1; charge settles it
       }
-      return true;
+      if (named) s.holds.set(named, { hold: h, state: "held", charged: 0 });
+      return { kind: "held" as const, hold: h };
+    },
+    async claimed(device, recording) {
+      const row = s.holds.get(device + "/" + recording);
+      return row ? (row.state === "settled" && row.charged > 0
+        ? { kind: "settled" as const, seconds: row.hold.seconds }
+        : { kind: "reused" as const, hold: row.hold, charged: row.charged }) : null;
     },
     async settle(h, seconds) {
+      const named = h.recording ? h.device + "/" + h.recording : null;
+      const row = named ? s.holds.get(named) : null;
+      if (row) {
+        // Counted with something: a retry counts nothing. Counted with nothing (no model typed it): the retry counts once.
+        if (row.state === "settled" && row.charged > 0) return;
+        if (row.state === "settled") {
+          row.charged = seconds;
+          await store.charge(h.device, h.month, h.bucket, seconds, h.sub, h.grant);
+          return;
+        }
+        row.state = "settled";
+        row.charged = seconds;
+        await store.charge(h.device, h.month, h.bucket, seconds - h.seconds, h.sub, h.grant);
+        return;
+      }
       if (s.settled.has(h.id)) return;
       s.settled.add(h.id);
       await store.charge(h.device, h.month, h.bucket, seconds - h.seconds, h.sub, h.grant);
@@ -332,6 +361,107 @@ describe("transcription server", () => {
     const failing = (async () => Response.json({ error: { message: "busy" } }, { status: 503 })) as unknown as typeof fetch;
     const res = await handle(transcribe(5), env, store, now, failing);
     expect(res.status).toBe(503);
+    expect(s.free).toBe(0);
+  });
+
+  describe("one recording sent again (X-Recording-Id)", () => {
+    // Review 2026-12-07: the upload sent while recording dropped, and the whole file sent again held and counted the
+    // same recording twice, so a phone paid twice for one dictation.
+    const rid = "0b8e2a5c-1f4d-4c3a-9a77-2f0e5d6c9b1a";
+    const withId = (id: string | null = rid) => ({ "X-Device-Id": device, ...(id ? { "X-Recording-Id": id } : {}) });
+    const send = (store: Store, headers = withId(), fetcher = ok) =>
+      handle(transcribe(10, {}, headers), env, store, now, fetcher);
+
+    it("holds and counts it once, however many tries reach the server", async () => {
+      const { s, store } = memoryStore();
+      for (let i = 0; i < 3; i++) expect((await send(store)).status).toBe(200);
+      expect(s.free).toBeCloseTo(10, 5);
+    });
+
+    it("counts each recording of its own, and old apps without an ID as before", async () => {
+      const { s, store } = memoryStore();
+      expect((await send(store, withId("aaaaaaaa-0000-4000-8000-000000000001"))).status).toBe(200);
+      expect((await send(store, withId("aaaaaaaa-0000-4000-8000-000000000002"))).status).toBe(200);
+      expect((await send(store, withId(null))).status).toBe(200);
+      expect((await send(store, withId(null))).status).toBe(200);
+      expect(s.free).toBeCloseTo(40, 5);
+    });
+
+    it("ignores an ID that can't be the app's", async () => {
+      const { s, store } = memoryStore();
+      const junk = { "X-Device-Id": device, "X-Recording-Id": "not an id: " + "x".repeat(100) };
+      expect((await send(store, junk)).status).toBe(200);
+      expect((await send(store, junk)).status).toBe(200);
+      expect(s.free).toBeCloseTo(20, 5);
+    });
+
+    it("holds it once while the first try is still running", async () => {
+      const { s, store } = memoryStore();
+      let release!: () => void;
+      const gate = new Promise<void>((r) => { release = r; });
+      const slow = (async () => { await gate; return Response.json({ text: "hi", usage: { seconds: 10 } }); }) as unknown as typeof fetch;
+      const first = send(store, withId(), slow);
+      const second = send(store, withId(), slow);
+      release();
+      expect((await first).status).toBe(200);
+      expect((await second).status).toBe(200);
+      expect(s.free).toBeCloseTo(10, 5);
+    });
+
+    it("answers a recording it already counted, and counts nothing, even with nothing left", async () => {
+      const { s, store } = memoryStore({ free: 1790 });
+      expect((await send(store)).status).toBe(200);
+      expect(s.free).toBeCloseTo(1800, 5);
+      const again = await send(store);
+      expect(again.status).toBe(200);
+      expect(await again.json()).toEqual({ text: "hello" });
+      expect(s.free).toBeCloseTo(1800, 5);
+    });
+
+    it("counts a retry after a try that typed nothing, once", async () => {
+      // The first try's model was busy: its hold came back and it counted nothing. The app then sent the whole file
+      // (the WAV fallback, or the backup model): that one counts once, and a third try then counts nothing.
+      const { s, store } = memoryStore();
+      const busy = (async () => Response.json({ error: { message: "busy" } }, { status: 503 })) as unknown as typeof fetch;
+      expect((await send(store, withId(), busy)).status).toBe(503);
+      expect(s.free).toBe(0);
+      expect((await send(store)).status).toBe(200);
+      expect(s.free).toBeCloseTo(10, 5);
+      expect((await send(store)).status).toBe(200);
+      expect(s.free).toBeCloseTo(10, 5);
+    });
+
+    it("lets the WAV fallback be longer after a try that counted nothing", async () => {
+      // The app's WAV fallback sends the whole recording, untrimmed: longer than the trimmed Ogg the first try held.
+      const { s, store } = memoryStore();
+      const busy = (async () => Response.json({ error: { message: "busy" } }, { status: 503 })) as unknown as typeof fetch;
+      expect((await send(store, withId(), busy)).status).toBe(503);
+      const wav = await handle(transcribe(25, {}, withId()), env, store, now, ok);
+      expect(wav.status).toBe(200);
+      expect(s.free).toBeCloseTo(25, 5);
+    });
+
+    it("refuses a longer recording under the ID of one it already counted", async () => {
+      // Otherwise one paid recording's ID could type a longer one for free.
+      const { s, store } = memoryStore();
+      expect((await send(store)).status).toBe(200);
+      const longer = await handle(transcribe(60, {}, withId()), env, store, now, ok);
+      expect(longer.status).toBe(400);
+      expect((await longer.json() as { error: { code: string } }).error.code).toBe("recording_changed");
+      expect(s.free).toBeCloseTo(10, 5);
+    });
+  });
+
+  it("refuses a body past what a recording of MAX_RECORDING_SECONDS can be, before measuring it", async () => {
+    const { s, store } = memoryStore();
+    const e = { ...env, MAX_RECORDING_SECONDS: "1" } as Env;
+    // 1 s is at most 80,384 bytes here (64,000 a second and 16 KB around it); a bigger body is refused unread.
+    const big = new Uint8Array(80_385);
+    const res = await handle(new Request("https://example.com/v1/transcriptions", {
+      method: "POST", body: big, headers: { "X-Device-Id": device, "Content-Type": "audio/ogg", "X-Options": "{}" },
+    }), e, store, now, ok);
+    expect(res.status).toBe(413);
+    expect((await res.json() as { error: { code: string } }).error.code).toBe("too_long");
     expect(s.free).toBe(0);
   });
 

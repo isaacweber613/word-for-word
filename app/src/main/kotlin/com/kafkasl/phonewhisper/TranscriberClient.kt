@@ -22,8 +22,14 @@ object TranscriberClient {
                       val errorCode: String? = null,
                       /** The model Word for Word's server picked and that answered (its X-Model header). */
                       val servedBy: String? = null,
-                      /** An upload sent while recording failed in a way the whole file sent again may not. */
-                      val streamFailed: Boolean = false)
+                      /** How a failed request may be tried again (see [retryFor]); [Retry.NONE] when it can't. */
+                      val retry: Retry = Retry.NONE)
+
+    /**
+     * How a failed request may be tried again: as the whole file, buffered (its streamed or raw Ogg shape wasn't
+     * accepted), as WAV (the model refused the Ogg audio), or not at all.
+     */
+    enum class Retry { NONE, BUFFERED_OGG, WAV }
     data class CloudModel(
         val id: String,
         val name: String,
@@ -215,14 +221,23 @@ object TranscriberClient {
         })
     }
 
-    /** Who a recording goes to, and how it's described to them. */
+    /**
+     * Who a recording goes to, and how it's described to them. [recordingId] is the app's own name for the recording
+     * (a UUID): Word for Word's server counts one recording once, however many tries at it arrive (the upload while
+     * recording, the whole file sent again, the backup model), so a dropped answer never charges twice.
+     */
     class Target(val apiKey: String, val model: String, val verbatim: Boolean, val language: String,
-                 val deviceId: String? = null, val deviceToken: String? = null, val accessCode: String? = null) {
+                 val deviceId: String? = null, val deviceToken: String? = null, val accessCode: String? = null,
+                 val recordingId: String? = null) {
         val viaServer get() = deviceId != null
-        fun withLanguage(l: String) = Target(apiKey, model, verbatim, l, deviceId, deviceToken, accessCode)
-        fun withModel(m: String) = Target(apiKey, m, verbatim, language, deviceId, deviceToken, accessCode)
-        fun withToken(token: String?) = Target(apiKey, model, verbatim, language, deviceId, token, accessCode)
+        fun withLanguage(l: String) = Target(apiKey, model, verbatim, l, deviceId, deviceToken, accessCode, recordingId)
+        fun withModel(m: String) = Target(apiKey, m, verbatim, language, deviceId, deviceToken, accessCode, recordingId)
+        fun withToken(token: String?) = Target(apiKey, model, verbatim, language, deviceId, token, accessCode, recordingId)
+        fun withRecording(id: String) = Target(apiKey, model, verbatim, language, deviceId, deviceToken, accessCode, id)
     }
+
+    /** The header that names the recording to Word for Word's server, or null (OpenRouter, or no ID). */
+    internal fun recordingHeader(t: Target): String? = t.recordingId?.takeIf { t.viaServer }
 
     private fun requestFor(t: Target): Request.Builder {
         val builder = Request.Builder()
@@ -230,6 +245,7 @@ object TranscriberClient {
             builder.url(serverUrl).header("X-Device-Id", t.deviceId!!)
             t.deviceToken?.let { builder.header("X-Device-Token", it) }
             t.accessCode?.let { builder.header("X-Access-Code", it) }
+            recordingHeader(t)?.let { builder.header("X-Recording-Id", it) }
         } else {
             builder.url(openRouterUrl)
                 .header("Authorization", "Bearer ${t.apiKey}")
@@ -258,12 +274,15 @@ object TranscriberClient {
 
     fun transcribe(t: Target, audio: ByteArray, format: String, callback: (Result) -> Unit) {
         val builder = requestFor(t)
-        val request = if (raw(t, format)) {
+        val rawSent = raw(t, format)
+        val request = if (rawSent) {
             builder.header("X-Options", options(t)).post(audio.toRequestBody("audio/$format".toMediaType())).build()
         } else {
             builder.post(buildBody(audio, t.model, t.verbatim, t.language, format).toRequestBody("application/json".toMediaType())).build()
         }
-        send(t, timed(t, format, streamed = false).newCall(request), false, callback) { retry -> transcribe(retry, audio, format, callback) }
+        send(t, timed(t, format, streamed = false).newCall(request), false, rawSent, callback) { retry ->
+            transcribe(retry, audio, format, callback)
+        }
     }
 
     /**
@@ -281,7 +300,8 @@ object TranscriberClient {
 
         init {
             val builder = requestFor(t)
-            body = if (raw(t, "ogg")) {
+            val rawSent = raw(t, "ogg")
+            body = if (rawSent) {
                 builder.header("X-Options", options(t))
                 StreamBody("audio/ogg".toMediaType(), "", "", base64 = false)
             } else {
@@ -289,11 +309,11 @@ object TranscriberClient {
                 StreamBody("application/json".toMediaType(), before, after, base64 = true)
             }
             call = timed(t, "ogg", streamed = true).newCall(builder.post(body).build())
-            send(t, call, true, ::answered) { retry ->
+            send(t, call, true, rawSent, ::answered) { retry ->
                 // The model refused the language: the whole file again, letting it guess.
                 val again = full
                 if (again != null) transcribe(retry, again, "ogg", ::answered)
-                else answered(Result(null, "The model refused the language.", streamFailed = true))
+                else answered(Result(null, "The model refused the language."))
             }
         }
 
@@ -320,30 +340,49 @@ object TranscriberClient {
     private fun timed(t: Target, format: String, streamed: Boolean) =
         client.newBuilder().eventListener(UploadTiming(if (t.viaServer) "server" else "openrouter", t.model, format, streamed)).build()
 
-    private fun send(t: Target, call: Call, streamed: Boolean, callback: (Result) -> Unit, retry: (Target) -> Unit) {
+    /** Answers that mean raw Ogg isn't taken (a server from before it, or a proxy in front): the whole file goes again as JSON. */
+    private val RAW_REJECTED = setOf(405, 415, 501)
+
+    /**
+     * How [r], an answer to a request that streamed its body in pieces ([streamed]) and/or sent raw Ogg ([rawSent]), may be
+     * tried again (review 2026-12-07): 411 means the pieces weren't accepted (no length up front), and a server that no
+     * longer takes raw Ogg says so with 405, 415 or 501, or with an answer that isn't JSON. Both go again as the whole
+     * file, buffered, which has its length and the server's own JSON. 400 is the model refusing the Ogg audio: WAV.
+     */
+    internal fun retryFor(r: Result, streamed: Boolean, rawSent: Boolean): Retry = when {
+        r.code == 411 && streamed -> Retry.BUFFERED_OGG
+        rawSent && (r.code in RAW_REJECTED || r.detail?.contains("isn't valid JSON") == true) -> Retry.BUFFERED_OGG
+        r.code == null && streamed -> Retry.BUFFERED_OGG
+        r.code == 400 -> Retry.WAV
+        else -> Retry.NONE
+    }
+
+    private fun send(t: Target, call: Call, streamed: Boolean, rawSent: Boolean, callback: (Result) -> Unit,
+                     languageRetry: (Target) -> Unit) {
         val languageSent = languageCode(t.model, t.language) != null
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) =
-                callback(Result(null, if (t.viaServer) serverNetworkError(e) else networkError(e), streamFailed = streamed))
+                callback(Result(null, if (t.viaServer) serverNetworkError(e) else networkError(e),
+                    retry = if (streamed) Retry.BUFFERED_OGG else Retry.NONE))
             override fun onResponse(call: Call, response: Response) {
                 val body = response.body?.string() ?: ""
                 val notJson = body.contains("isn't valid JSON")
                 if (languageSent && (response.code == 400 || response.code == 422) &&
                     !body.contains("does not exist") && !notJson) {
                     // The model refused the language: send again and let it guess.
-                    retry(t.withLanguage("auto"))
+                    languageRetry(t.withLanguage("auto"))
                 } else if (response.isSuccessful) {
                     callback(parseResponse(body).copy(servedBy = response.header("X-Model")))
                 } else {
-                    // A server that no longer takes raw Ogg (rolled back) says the body isn't JSON; the
-                    // caller sends the recording again as WAV in JSON, and later ones go as JSON.
-                    if (notJson) serverTakesOgg = false
+                    // A body streamed in pieces (411: no length up front) or raw Ogg the server no longer takes (rolled back, or
+                    // a proxy): this recording goes again as the whole file, buffered JSON, and later uploads too.
+                    if (rawSent && (notJson || response.code in RAW_REJECTED || (streamed && response.code == 411))) serverTakesOgg = false
                     val detail = parseResponse(body).error
                     val message = if (t.viaServer) serverError(response.code, body, detail, t.model)
                                   else httpError(response.code, detail, t.model)
                     val errorCode = try { JSONObject(body).getJSONObject("error").optString("code") } catch (e: Exception) { "" }
-                    callback(Result(null, message, response.code, detail, errorCode.ifBlank { null }, response.header("X-Model"),
-                        streamFailed = streamed && notJson))
+                    val failed = Result(null, message, response.code, detail, errorCode.ifBlank { null }, response.header("X-Model"))
+                    callback(failed.copy(retry = retryFor(failed, streamed, rawSent)))
                 }
             }
         })

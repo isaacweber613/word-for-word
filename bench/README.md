@@ -1,7 +1,7 @@
 # Latency bench
 
-Measures how long dictation takes from releasing the button to the text being ready to type, how
-many bytes go up per minute of recording, and cold start, with no real transcription calls.
+Measures how long dictation takes from releasing the button to the text being ready to type, and how
+many bytes go up per minute of recording, with no real transcription calls.
 
 - `make-clips.ps1` makes three test clips with Windows text to speech (10 s, 1 min, 5 min; 16 kHz,
   16-bit mono, the microphone's format): a 600 ms pause after each sentence, 1.5 s after every fifth,
@@ -15,8 +15,7 @@ many bytes go up per minute of recording, and cold start, with no real transcrip
   accessibility service runs, at the microphone's pace, releases, and times release to text.
 - `run.sh <label> [clips] [fake-server flags]` builds, installs, runs and prints the table
   (`analyze.mjs`, which also decodes the audio the server got and compares its length, speech
-  length and loudness with the clip). `cold-start.sh <label>` times `am start -W` on the Play
-  release build.
+  length and loudness with the clip).
 
 ## Where the delays come from
 
