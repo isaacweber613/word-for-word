@@ -58,35 +58,35 @@ flowchart TD
 
 ## 2. Core Dictation, Hold & Text Insertion Flow
 
-This sequence shows the critical path for a standard cloud dictation through Word for Word's server (the Play build with no user API key, or any build using an access link). Connection warming and Opus encoding overlap speech so post-stop latency stays under 50 ms; a side cancel `✕` overlay lets the user discard standard takes mid-recording.
+This sequence shows the critical path for a standard cloud dictation through Word for Word's server (the Play build with no user API key, or any build using an access link). Since `0.9.36` (PR #4), `CloudTranscription.Take` trims long (>1 s) quiet stretches with Silero VAD (`SpeechGate`), compresses via `OggOpus.Stream`, and streams the upload *while recording* starting with the first Ogg page (raw `audio/ogg` + `X-Options` when `HEAD /v1/transcriptions` advertises `X-Accepts-Audio: ogg`, else chunked base64 JSON), so only the final page remains at stop. Each recording sends a UUID `X-Recording-Id` so retries hold and count once. A side cancel `✕` overlay lets the user discard standard takes mid-recording (feedback pill shows 0.5 s).
 
 ```mermaid
 sequenceDiagram
     actor User
     participant Svc as WhisperAccessibilityService
-    participant Enc as OggOpus.Stream + OggWriter
-    participant Client as CloudTranscription / TranscriberClient
+    participant Enc as SpeechGate + OggOpus.Stream
+    participant Client as CloudTranscription.Take / Upload
     participant Worker as Cloudflare Worker (word-for-word)
     participant D1 as Cloudflare D1
     participant OR as OpenRouter STT
 
     User->>Svc: Tap floating mic (or physical shortcut)
     Svc->>Svc: Start AudioRecord (16 kHz, 16-bit mono PCM)
-    Svc->>Enc: OggOpus.Stream.start() (Android 10+)
-    Svc->>Client: CloudTranscription.warm() -> HEAD request + FreeMinutes.registerSoon()
+    Svc->>Client: CloudTranscription.warm() -> HEAD /v1/transcriptions (reads X-Accepts-Audio: ogg)
+    Svc->>Enc: CloudTranscription.Take starts SpeechGate + OggOpus.Stream (Android 10+)
     loop While speaking
-        Svc->>Enc: Feed PCM chunks -> Opus packets on background thread
+        Svc->>Enc: Feed PCM -> trim >1s pauses (800ms pad) -> Opus pages (5s bounded queue)
+        Enc->>Client: Stream Ogg pages live via chunked POST /v1/transcriptions (X-Recording-Id, X-Options)
     end
 
     User->>Svc: Tap mic again (stop)
-    Svc->>Enc: stream.finish() -> RFC 7845 Ogg Opus bytes (<50 ms)
-    Svc->>Client: CloudTranscription.run(wav, opusStream)
-    Client->>Worker: POST /v1/transcriptions (base64 Ogg, X-Device-Id, X-Device-Token, X-Access-Code)
+    Svc->>Enc: Finish final Ogg page & close request stream (<50 ms)
+    Note over Client,Worker: On 411 Length Required or stale raw-Ogg, retry buffered whole-file with same X-Recording-Id
 
-    Worker->>Worker: Validate base64 & measure audioLength(ogg/wav) from packets
+    Worker->>Worker: Cap body (<=32 MB), parse audio/ogg or base64 JSON & measure audioLength()
     Worker->>D1: store.account() -> expire stale holds (>100s / >210s) & load usage/grant/sub/credit/models
     Worker->>Worker: Verify X-Device-Token (HMAC) or valid grant
-    Worker->>D1: store.reserve(hold, limit) -> atomic upsert + INSERT recording_holds
+    Worker->>D1: store.claim / reserve(hold, limit, X-Recording-Id) -> atomic upsert + recording_holds
     alt Out of time (402)
         Worker-->>Client: 402 (free_minutes_used / hours_used / given_hours_used)
         Client->>Client: Billing.sync() retry once; else failWithRetry + SubscribeSheet
@@ -98,7 +98,7 @@ sequenceDiagram
         Worker->>Worker: ctx.waitUntil(store.settle(hold, planSeconds))
         Worker-->>Client: 200 JSON + X-Model header
         par Async settlement
-            Worker->>D1: Reconcile charged - held & DELETE recording_holds
+            Worker->>D1: Reconcile charged - held & mark recording_holds settled (kept RECORDING_REUSE_MS if named)
         end
         Client-->>Svc: Outcome(text, model)
         Svc->>Svc: Save to HistoryStore (single-thread executor)
@@ -163,7 +163,7 @@ All 12 tables live in D1 database `word-for-word`:
 | `grants` | `id` (`UNIQUE(code)`, `UNIQUE(lower(who))`, `UNIQUE(device)`) | Access-link grants (12-char alphanumeric `code`) and Failed-checks device-specific grants (`device` set). `seconds = NULL` means unlimited. |
 | `grant_usage` | `(grant_id, month)` | Monthly UTC plan seconds consumed across all phones using a grant. |
 | `yiddish_takes` | `take` (idx: `job`, `(device, state)`) | Upfront hold & settlement ledger for Yiddish takes (`held`, `charged`, `released`, `expired`, `refunded`). Expires after `TAKE_RUNS_MS` (210 s). |
-| `recording_holds` | `id` (idx: `(device, state)`) | Upfront hold & settlement ledger for OpenRouter recordings (`held`, `expired`, deleted on `settled`). Expires after `RECORDING_RUNS_MS` (100 s). |
+| `recording_holds` | `id` (idx: `(device, state)`, `UNIQUE(device, recording)`) | Upfront hold & settlement ledger for OpenRouter recordings (`held`, `settled`, `expired`). `recording` (`X-Recording-Id`) + `settled_at` ensure streaming uploads, buffered retries, and backups hold and count once (`Store.claim`/`claimed`, kept `RECORDING_REUSE_MS` after settlement). Expires after `RECORDING_RUNS_MS` (100 s). |
 | `failed_checks` | `device` | Telemetry of Play Integrity failures (`model`, `android`, `app_version`, `reason`, `first_seen`, `last_seen`, `count`). Deleted when device later passes (unless granted hours). |
 
 ### 4.2 On-Device Storage (Android Private App Directory)
@@ -176,7 +176,7 @@ All 12 tables live in D1 database `word-for-word`:
 | **Button positions** | `SharedPreferences("button_positions")` | Per-package overlay edge and vertical fraction (`"L,0.5"` or `"R,0.5"`). |
 | **Transcription history** | `filesDir/history.json` | JSON array of `{time, text, model, audio?, error?}` entries, atomically written via `.tmp` rename. Pruned at 24 hours unless `keep_history_forever` is true. |
 | **Saved audio** | `filesDir/audio/<time>.ogg\|wav` | Kept automatically for failed transcriptions and for all dictations when `always_save_audio` is enabled. Shared via `FileProvider` (`${applicationId}.files`). |
-| **On-demand VAD weights** | `filesDir/silero-vad-v6.bin` | 1.2 MB little-endian float32 Silero VAD v6 weights downloaded from GitHub `main` (SHA-256 verified) only when Live transcription is enabled. |
+| **On-demand VAD weights** | `filesDir/silero-vad-v6.bin` | 1.2 MB little-endian float32 Silero VAD v6 weights downloaded in the background from GitHub `main` (SHA-256 verified) on first dictation (for pause trimming) or when enabling Live transcription. |
 | **Temporary decode & debug cache** | `cacheDir/pcm*`, `cacheDir/shared*`, `cacheDir/update.apk`, `filesDir/fake-mic.pcm` (debug only) | Ephemeral decoded PCM for `ShareActivity` (deleted in `onDestroy`), downloaded APK for `selfInstall`, and optional 16 kHz PCM mic override used only in debug emulator tests. |
 
 ## 5. Security & Trust Boundaries
@@ -193,7 +193,7 @@ All 12 tables live in D1 database `word-for-word`:
 3. **Abuse Prevention on `POST /v1/transcriptions`:**
    - **Strict payload allowlist (`forwardedBody`):** Only `model` (server-chosen), `input_audio.{data,format}`, optional `language`, and exact per-provider verbatim switches (`azure`, `elevenlabs`, `deepgram`, `assemblyai`) are forwarded to OpenRouter. Clients cannot inject provider routing, remote URLs, or paid add-on flags.
    - **Packet-level duration inspection (`audioLength`):** Server parses raw Ogg Opus packets (RFC 7845 / RFC 6716 TOC bytes) and 16 kHz 16-bit mono WAV headers directly from strict base64, rejecting non-standard headers, chained Ogg streams, and IEC 61937 S/PDIF sync-word bursts (`0x72 0xF8 0x1F 0x4E`, 2+ occurrences in first 64 KB) that `ffmpeg` could decode as hidden compressed audio.
-   - **Atomic holds (`Store.reserve` / `Store.holdTake`):** Prevents concurrent burst attacks on the last second of any quota bucket.
+   - **Body cap & idempotent recording holds (`Store.claim` / `reserve` / `holdTake`):** Worker caps incoming request bodies before buffering (32 MB or less with `MAX_RECORDING_SECONDS`). Atomic holds prevent concurrent burst attacks on the last second of any quota bucket, and `X-Recording-Id` (`recording_holds.recording`) guarantees retries count once while refusing longer bodies under an already-counted ID.
    - **Spending ceiling:** The server's `OPENROUTER_KEY` has a hard monthly dollar limit configured on OpenRouter; optional `OPENROUTER_PAID_KEY`, `MAX_RECORDING_SECONDS`, `DEVICE_LIMITER`, and `ADDRESS_LIMITER` hooks are implemented and ready to enable in `server/wrangler.jsonc`.
 4. **Device-Bound Settings & Privacy Boundaries:**
    - `SettingsBackup.THIS_PHONE` prevents importing another device's `device_token`, `acc_disclosure_agreed`, `yiddish_training_consent`, or `yiddish_install`.

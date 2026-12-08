@@ -20,12 +20,11 @@ This file records the major architectural decisions found in git history, `AGENT
 - **Decision:** GitHub APKs continue to be signed with the developer debug keystore; Google Play AABs are signed with the private upload keystore (`keystore.properties`) and re-signed by Play App Signing. Signing keys are backed up encrypted in a separate private secrets repository (never committed to this public repo).
 - **Why:** Existing GitHub installs cannot upgrade over a different signing key without uninstalling and losing local settings/history. Both Play App Signing SHA-256 fingerprints (`BC:1E:...` and `D3:6A:...`) plus the GitHub debug certificate fingerprint (`90:79:...`) are listed in `ASSET_LINKS` (`server/src/index.ts`) so Android App Links work across all installs.
 
-### ADR-04: Streaming Ogg Opus via Custom `OggWriter.kt` + `<50 ms` Post-Stop Gate (0.9.6–0.9.9)
-- **Decision:** Compress speech to 24 kbps Ogg Opus *while recording* (`OggOpus.Stream`) using Android's `MediaCodec` + a custom pure-Kotlin RFC 7845 muxer (`OggWriter.kt`), warm the HTTP connection on record start (`CloudTranscription.warm`), and gate every GitHub release with `AfterStopSpeedTest`.
+### ADR-04: Streaming Ogg Opus, Upload-While-Recording & `<50 ms` Post-Stop Gate (0.9.6–0.9.9, 0.9.36 PR #4)
+- **Decision:** Compress speech to 24 kbps Ogg Opus *while recording* (`OggOpus.Stream`, 5 s bounded encoder queue) using Android's `MediaCodec` + a custom pure-Kotlin RFC 7845 muxer (`OggWriter.kt`), warm the HTTP connection on record start (`CloudTranscription.warm`), and gate every GitHub release with `AfterStopSpeedTest`. Since `0.9.36` (PR #4), `CloudTranscription.Take` also trims >1 s quiet stretches with Silero VAD (`SpeechGate`, 800 ms speech pad; weights downloaded in background on first dictation) and streams Ogg pages over a chunked upload *while speaking* (`TranscriberClient.Upload`: raw `audio/ogg` + `X-Options` when `HEAD /v1/transcriptions` returns `X-Accepts-Audio: ogg`, else chunked base64 JSON), attaching a UUID `X-Recording-Id` so retries hold and count once on the server (`recording_holds.recording`, `Store.claim`/`claimed`) and falling back to buffered whole-file upload on 411/stale raw-Ogg.
 - **Why:**
-  - Uncompressed WAV was 12× larger (~440 KB vs ~38 KB for 14 s), stalling on weak cellular networks.
-  - Microsoft MAI-Transcribe 2 rejected Android's native `MediaMuxer` Ogg output as malformed (2026-11-19), whereas RFC-compliant pages from `OggWriter` work across all 4 built-in OpenRouter models.
-  - Compressing *after* stopping took ~7 s on real hardware in 0.9.7–0.9.8 (caused by `dequeueOutputBuffer` 10 ms waits per slice). Streaming during speech dropped post-stop work to ~14–24 ms; `AfterStopSpeedTest` enforces `<50 ms` on both compression finish and stop-to-first-upload-byte.
+  - Uncompressed WAV was 12× larger (~440 KB vs ~38 KB for 14 s), stalling on weak cellular networks; MAI-Transcribe 2 rejected Android's native `MediaMuxer` Ogg output (2026-11-19).
+  - Uploading while recording + trimming pauses + raw binary Ogg cut release-to-text latency by 14% (10 s), 32% (1 min), and 68% (5 min: 4,160 ms → 1,320 ms) and shrank uploaded bytes per minute by 37–43% (`bench/latency-results.md`), while `X-Recording-Id` prevents double-charging across retries.
 
 ### ADR-05: Android 13+ IME `commitText` Without Read-Back (0.9.22–0.9.25)
 - **Decision:** On Android 13+ (`SDK_INT >= 33`), `WhisperAccessibilityService.injectText()` types directly via `inputMethod.currentInputConnection.commitText()` (`flagInputMethodEditor`) with **no read-back check**. Older Android or missing input connections fall back to `ACTION_SET_TEXT` followed by an immediate synchronous `checkTextLanded()` read-back; if dropped, copy to clipboard with `"Couldn't type here. Copied to clipboard and saved to history"`.
@@ -81,6 +80,10 @@ This file records the major architectural decisions found in git history, `AGENT
 ### ADR-13: Paged Settings UI with Top Back Bar (0.9.30)
 - **Decision:** Replace the single long settings screen and blue section headers in `MainActivity` with in-place pages (`page()`, `openPage()`) sharing a top back arrow (`BackBar.kt`, also used by `HistoryActivity`), and hide the `Status` row once setup is complete.
 - **Why:** As settings grew (Live transcription, ElevenLabs key, cursor-visibility exceptions, shortcuts, billing, privacy, backup), grouped pages keep the top-level screen uncluttered while Android's system back gesture naturally returns to the main page.
+
+### ADR-14: Multi-File Background Share With Notification Timer (0.9.35)
+- **Decision:** Accept `ACTION_SEND_MULTIPLE` in `ShareActivity` (transcribing files in order, one paragraph per file, one History entry), move the share screen behind the calling app when notifications + the accessibility service are active, and display elapsed timer, progress, and Stop in `ShareNotice`. Do **not** set `excludeFromRecents` on `ShareActivity`.
+- **Why:** Users sharing long voice notes want to return to their chat immediately without staring at a modal progress dialog; Android trimmed the hidden task within 0.5 s (`recent-task-trimmed`) when `excludeFromRecents` was enabled.
 
 ---
 

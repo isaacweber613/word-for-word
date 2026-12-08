@@ -13,7 +13,7 @@
 | **OpenRouter** | Speech-to-text API provider for proxied users | `https://openrouter.ai` | API keys (`OPENROUTER_KEY` with monthly spending cap, optional `OPENROUTER_PAID_KEY`), spend & model availability. |
 | **PostHog (US Cloud)** | Anonymous usage telemetry & upload timing analytics | `https://us.posthog.com` | Events: `recording_started`, `transcribed`, `transcription_failed`, `live_failed`, `text_inserted`, `upload_timing`, `device_check`, `analytics_turned_off`. |
 | **Yiddish Admin Dashboard (External)** | Manages Word for Word D1 `models`, `grants` (Access links), and `failed_checks` | `https://yiddishvoicetotext.com` (Admin → Models / Access / Failed checks) | Writes directly to the shared `word-for-word` D1 database. |
-| **Google Groups** | Closed-testing opt-in group linked to Play Console | `https://groups.google.com/g/word-for-word-testers` | Early-access tester membership (must maintain ≥12 opted-in testers for 14 consecutive days for Play production eligibility). |
+| **Google Groups** | Closed-testing opt-in group linked to Play Console | `https://groups.google.com/g/word-for-word-testers` | Early-access tester membership (14-day closed test completed; Play production access application submitted 2026-12-07). |
 
 ## 2. Environment Variables, Secrets & Config Inventory
 
@@ -124,7 +124,7 @@ npm test
 
 ### 4.3 Cloudflare Worker (`server/`) & D1 Migrations
 1. **Run tests first:** `cd server && npm test`.
-2. **Apply D1 migrations first (if `server/schema.sql` changed):**
+2. **Apply D1 migrations first (if `server/schema.sql` changed — e.g. `0.9.36` added `recording_holds.recording`, `settled_at`, and unique index `recording_holds_recording`):**
    ```bash
    cd server
    npx wrangler d1 execute word-for-word --remote --command "<ALTER / CREATE TABLE SQL>"

@@ -2,25 +2,25 @@
 
 > **Audience:** Any future AI coding agent or engineer inheriting this repository cold.
 > **Repository:** `isaacweber613/word-for-word` (public GitHub repo, default branch `main`; forked from `kafkasl/phone-whisper`).
-> **Last verified:** 2026-12-02 against `v0.9.33` (`versionCode = 70`, commit `bc625c7`).
+> **Last verified:** 2026-12-08 against `v0.9.36` (`versionCode = 73`, commit `118ef24b`).
 
 ## Executive Summary
 
 **Word for Word** (`applicationId = com.isaacweber.wordforword`, Kotlin package `com.kafkasl.phonewhisper`) is a push-to-talk dictation app for Android 6+ (`minSdk = 23`, `compileSdk = 36`, `targetSdk = 36`). Unlike voice keyboards, it leaves the user's normal keyboard intact and uses an Android `AccessibilityService` to:
 
 1. Show a floating microphone button whenever the keyboard is open or a text field has cursor focus (or trigger via a physical keypad shortcut), plus a side cancel `✕` while recording standard takes.
-2. Record 16 kHz 16-bit mono PCM audio and stream-compress it to Ogg Opus while speaking (Android 10+).
-3. Transcribe speech verbatim (no LLM rewriting) via OpenRouter speech-to-text models—either directly with the user's own OpenRouter API key, or through Word for Word's Cloudflare Worker proxy (`server/`) for Google Play free minutes, paid subscriptions, and link-based access grants.
+2. Record 16 kHz 16-bit mono PCM audio, trim >1 s pauses with on-device Silero VAD, stream-compress to Ogg Opus, and stream the upload *while speaking* (`CloudTranscription.Take`, raw `audio/ogg` to servers advertising `X-Accepts-Audio: ogg`, Android 10+).
+3. Transcribe speech verbatim (no LLM rewriting) via OpenRouter speech-to-text models—either directly with the user's own OpenRouter API key, or through Word for Word's Cloudflare Worker proxy (`server/`) for Google Play free minutes, paid subscriptions, and link-based access grants (with `X-Recording-Id` idempotent holds).
 4. Optionally run **Live transcription** (off by default): either splitting cloud takes at 500 ms pauses via an on-device pure-Kotlin Silero VAD v6 (`SileroVad.kt`, `PauseSplitter.kt`) or—when the user enters their own ElevenLabs API key—streaming directly over WebSocket to ElevenLabs Scribe v3 Live (`ElevenLabsLive.kt`) with in-place partial updates on Android 13+.
 5. Type the exact words at the cursor (Android 13+ Accessibility IME `commitText`, falling back to `ACTION_SET_TEXT`, paste, or clipboard copy).
-6. Transcribe shared audio/video files (`ShareActivity`) and support optional Yiddish dictation routed to an external Yiddish speech model Worker (`yiddishtry`).
+6. Transcribe single or multiple shared audio/video files in the background with a notification timer/Stop control (`ShareActivity`, `ShareNotice`) and support optional Yiddish dictation routed to an external Yiddish speech model Worker (`yiddishtry`).
 
 ### Distribution & Live Surfaces
 
 | Surface | URL / Artifact | Notes |
 | --- | --- | --- |
 | **GitHub Repo & Releases** | `https://github.com/isaacweber613/word-for-word` | Ships `WordForWord.apk` (`browser` flavor) and `WordForWordSelfUpdate.apk` (`selfInstall` flavor). |
-| **Google Play (Closed Testing)** | `https://play.google.com/apps/testing/com.isaacweber.wordforword` | Requires joining `https://groups.google.com/g/word-for-word-testers` first. Uses `play` flavor (`WordForWordPlay.aab`). |
+| **Google Play (Closed Testing / Production Pending)** | `https://play.google.com/apps/testing/com.isaacweber.wordforword` | Requires joining `https://groups.google.com/g/word-for-word-testers` first. Uses `play` flavor (`WordForWordPlay.aab`). Production access application submitted 2026-12-07. |
 | **Transcription & Billing API** | `https://word-for-word.ynbsd6242.workers.dev` | Cloudflare Worker (`server/`) backed by Cloudflare D1 (`word-for-word`). Also serves `https://nuchemweber.com/.well-known/assetlinks.json`. |
 | **Landing Page & Access Link Fallback** | `https://nuchemweber.com/wordforword` | Static Cloudflare Worker (`site/`) serving `docs/`. Access links use `https://nuchemweber.com/wordforword/a/?c=<code>`. |
 | **Privacy Policy** | `https://nuchemweber.com/wordforword/privacy` (and GitHub Pages via `.github/workflows/privacy.yml`) | Rendered from `PRIVACY.md` via `scripts/render-privacy.py` into `docs/privacy.html`. |
@@ -55,7 +55,7 @@ Read only the files needed for your current task:
 | [`codebase-map.md`](codebase-map.md) | Full annotated directory tree, all Android/Worker entry points, and module-by-module symbol reference (including flavor overrides and legacy upstream files). |
 | [`decisions.md`](decisions.md) | Architectural Decision Records (ADRs) from git history and code comments, plus hard invariants ("NEVER break these"). |
 | [`access-and-ops.md`](access-and-ops.md) | Service & dashboard map, secrets/env-var inventory (names & storage locations only), local testing runbook, release/deploy pipelines, and failure recovery. |
-| [`roadmap.md`](roadmap.md) | Verified state as of 2026-12-02, open PRs/branches, known caveats/tech debt, and prioritized next steps through Play production launch. |
+| [`roadmap.md`](roadmap.md) | Verified state as of 2026-12-08, open PRs/branches, known caveats/tech debt, and prioritized next steps through Play production launch. |
 | [`READ-THIS-LAST.md`](READ-THIS-LAST.md) | Candid orientation: the 5 most fragile parts of the codebase, common time-wasting pitfalls, and an exact "first 5 minutes" checklist. |
 
 ### Existing Authoritative Repository Docs
