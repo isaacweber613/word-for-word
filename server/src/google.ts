@@ -7,6 +7,11 @@
 export const PACKAGE = "com.isaacweber.wordforword";
 const API = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/" + PACKAGE + "/purchases";
 
+/** How long a Google call may take before it is given up (ms). Every Google answer here is normally well under a second. */
+export const GOOGLE_TIMEOUT_MS = 10_000;
+const timed = (init: RequestInit = {}): RequestInit =>
+  ({ ...init, signal: init.signal ?? AbortSignal.timeout(GOOGLE_TIMEOUT_MS) });
+
 interface ServiceAccount { client_email: string; private_key: string; token_uri?: string }
 
 const PUBLISHER_SCOPE = "https://www.googleapis.com/auth/androidpublisher";
@@ -33,11 +38,11 @@ async function accessToken(json: string, scope: string, fetcher: typeof fetch, n
     iss: sa.client_email, scope, aud: tokenUri, iat, exp: iat + 3600,
   }));
   const signature = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(unsigned));
-  const res = await fetcher(tokenUri, {
+  const res = await fetcher(tokenUri, timed({
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=" + unsigned + "." + b64url(signature),
-  });
+  }));
   if (!res.ok) throw new Error("Google sign-in failed: " + res.status);
   const body = await res.json() as { access_token: string; expires_in: number };
   cached.set(scope, { token: body.access_token, until: now + body.expires_in * 1000 });
@@ -59,7 +64,7 @@ export async function verify(serviceAccount: string, product: string, token: str
                              fetcher: typeof fetch, now: number): Promise<Verified> {
   const auth = { Authorization: "Bearer " + await accessToken(serviceAccount, PUBLISHER_SCOPE, fetcher, now) };
   if (subscription) {
-    const res = await fetcher(API + "/subscriptionsv2/tokens/" + encodeURIComponent(token), { headers: auth });
+    const res = await fetcher(API + "/subscriptionsv2/tokens/" + encodeURIComponent(token), timed({ headers: auth }));
     if (!res.ok) return refused(res, serviceAccount);
     const s = await res.json() as { subscriptionState?: string; lineItems?: { productId?: string; expiryTime?: string }[] };
     const item = s.lineItems?.find((i) => i.productId === product) ?? s.lineItems?.[0];
@@ -78,7 +83,7 @@ export async function verify(serviceAccount: string, product: string, token: str
 export async function productState(serviceAccount: string, product: string, token: string, fetcher: typeof fetch, now: number,
                                    auth?: { Authorization: string }): Promise<number | null> {
   const headers = auth ?? { Authorization: "Bearer " + await accessToken(serviceAccount, PUBLISHER_SCOPE, fetcher, now) };
-  const res = await fetcher(API + "/products/" + encodeURIComponent(product) + "/tokens/" + encodeURIComponent(token), { headers });
+  const res = await fetcher(API + "/products/" + encodeURIComponent(product) + "/tokens/" + encodeURIComponent(token), timed({ headers }));
   if (!res.ok) return refused(res, serviceAccount);
   const p = await res.json() as { purchaseState?: unknown };
   return typeof p.purchaseState === "number" ? p.purchaseState : null;
@@ -104,7 +109,7 @@ export async function voidedPurchases(serviceAccount: string, fetcher: typeof fe
   let page = "";
   do {
     // type 0: one-time purchases only (subscriptions are re-checked one by one, see recheckDue).
-    const res = await fetcher(API + "/voidedpurchases?type=0" + (page ? "&token=" + encodeURIComponent(page) : ""), { headers: auth });
+    const res = await fetcher(API + "/voidedpurchases?type=0" + (page ? "&token=" + encodeURIComponent(page) : ""), timed({ headers: auth }));
     if (!res.ok) {
       console.error("Google Play voided purchases", res.status, (await res.text()).slice(0, 300));
       throw new Error("Google answered " + res.status);
@@ -144,12 +149,12 @@ export interface IntegrityPayload {
  */
 export async function decodeIntegrity(serviceAccount: string, token: string, fetcher: typeof fetch,
                                       now: number): Promise<IntegrityPayload | null> {
-  const res = await fetcher("https://playintegrity.googleapis.com/v1/" + PACKAGE + ":decodeIntegrityToken", {
+  const res = await fetcher("https://playintegrity.googleapis.com/v1/" + PACKAGE + ":decodeIntegrityToken", timed({
     method: "POST",
     headers: { Authorization: "Bearer " + await accessToken(serviceAccount, INTEGRITY_SCOPE, fetcher, now),
       "Content-Type": "application/json" },
     body: JSON.stringify({ integrity_token: token }),
-  });
+  }));
   if (!res.ok) {
     const text = (await res.text()).slice(0, 300);
     console.error("Play Integrity decode", res.status, text);

@@ -308,6 +308,68 @@ describe("transcription server", () => {
     expect(tried).toEqual(["a"]);
   });
 
+  it("gives up on a model that hangs and answers with the backup inside the deadline", async () => {
+    const tried: string[] = [];
+    const hang = (init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init.signal?.addEventListener("abort", () => reject(Object.assign(new Error("timed out"), { name: "TimeoutError" })));
+    });
+    const fetcher = (async (_u: string, init: RequestInit) => {
+      const m = JSON.parse(init.body as string).model;
+      tried.push(m);
+      return m === "a" ? hang(init) : Response.json({ text: "hi" });
+    }) as unknown as typeof fetch;
+    const models = { free: [{ id: "a", per_hour: 0.1 }, { id: "b", per_hour: 0.1 }], paid: [] };
+    const timed = { ...env, OPENROUTER_DEADLINE_MS: "3000", OPENROUTER_ATTEMPT_MS: "150" } as Env;
+    const started = Date.now();
+    const res = await handle(transcribe(5), timed, memoryStore({ models }).store, now, fetcher);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("X-Model")).toBe("b");
+    expect(tried).toEqual(["a", "b"]);
+    expect(Date.now() - started).toBeLessThan(2500);
+  });
+
+  it("answers 502 inside the deadline when every model hangs", async () => {
+    const fetcher = (async (_u: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init.signal?.addEventListener("abort", () => reject(Object.assign(new Error("timed out"), { name: "TimeoutError" })));
+    })) as unknown as typeof fetch;
+    const models = { free: [{ id: "a", per_hour: 0.1 }, { id: "b", per_hour: 0.1 }], paid: [] };
+    const timed = { ...env, OPENROUTER_DEADLINE_MS: "450", OPENROUTER_ATTEMPT_MS: "150" } as Env;
+    const started = Date.now();
+    const res = await handle(transcribe(5), timed, memoryStore({ models }).store, now, fetcher);
+    expect(res.status).toBe(502);
+    expect(Date.now() - started).toBeLessThan(2500);
+  });
+
+  it("still answers when a model is slow but inside its budget", async () => {
+    const fetcher = (async () => {
+      await new Promise((r) => setTimeout(r, 300));
+      return Response.json({ text: "hi" });
+    }) as unknown as typeof fetch;
+    const models = { free: [{ id: "a", per_hour: 0.1 }, { id: "b", per_hour: 0.1 }], paid: [] };
+    const timed = { ...env, OPENROUTER_DEADLINE_MS: "3000", OPENROUTER_ATTEMPT_MS: "1000" } as Env;
+    const started = Date.now();
+    const res = await handle(transcribe(5), timed, memoryStore({ models }).store, now, fetcher);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("X-Model")).toBe("a");
+    expect(Date.now() - started).toBeGreaterThanOrEqual(300);
+    expect(Date.now() - started).toBeLessThan(2500);
+  });
+
+  it("tries the backups when a model can't be reached at all", async () => {
+    const tried: string[] = [];
+    const fetcher = (async (_u: string, init: RequestInit) => {
+      const m = JSON.parse(init.body as string).model;
+      tried.push(m);
+      if (m === "a") throw new TypeError("fetch failed");
+      return Response.json({ text: "hi" });
+    }) as unknown as typeof fetch;
+    const models = { free: [{ id: "a", per_hour: 0.1 }, { id: "b", per_hour: 0.1 }], paid: [] };
+    const res = await handle(transcribe(5), env, memoryStore({ models }).store, now, fetcher);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("X-Model")).toBe("b");
+    expect(tried).toEqual(["a", "b"]);
+  });
+
   it("sends again without the language when a model refuses it", async () => {
     const bodies: Record<string, unknown>[] = [];
     const fetcher = (async (_u: string, init: RequestInit) => {

@@ -88,6 +88,12 @@ export interface Env {
    * stops paying subscribers too. Unset: every call uses OPENROUTER_KEY, as before.
    */
   OPENROUTER_PAID_KEY?: string;
+  /**
+   * Optional caps (ms) on waiting for a model: total for all attempts (default 55000, under the app's
+   * 70 s read timeout) and per attempt (default grows with the recording's length). Tests set them small.
+   */
+  OPENROUTER_DEADLINE_MS?: string;
+  OPENROUTER_ATTEMPT_MS?: string;
   /** Optional: the longest recording one call may send, in seconds of audio, estimated from its size. Unset: no limit. */
   MAX_RECORDING_SECONDS?: string;
   /** Optional rate limits (wrangler.jsonc "ratelimits"): recordings and purchases per phone, phone checks per address. */
@@ -804,35 +810,63 @@ export async function handle(request: Request, env: Env, store: Store, now = new
   const models = pick.paid ? a.models.paid : a.models.free;
 
   const key = env.OPENROUTER_PAID_KEY && !grantOnly && subscribed(a.sub, now.getTime()) ? env.OPENROUTER_PAID_KEY : env.OPENROUTER_KEY;
-  const send = (b: object) => fetcher(OPENROUTER_URL, {
+  const send = (b: object, signal: AbortSignal) => fetcher(OPENROUTER_URL, {
     method: "POST",
     headers: { "Authorization": "Bearer " + key, "Content-Type": "application/json", "X-Title": "Word for Word" },
     body: JSON.stringify(b),
+    signal,
   });
 
-  // The main model, then each backup when the one before is missing, busy or down.
+  // The main model, then each backup when the one before is missing, busy or down. Each attempt is
+  // capped and all attempts share one deadline under the app's 70 s wait, so a model that hangs
+  // cannot hold the recording until the app gives up, and a failed attempt (timeout or connection)
+  // falls through to the backups instead of failing the recording.
+  const positive = (v: string | undefined) => { const n = Number(v); return v && Number.isFinite(n) && n > 0 ? n : null; };
+  const deadlineMs = Math.min(positive(env.OPENROUTER_DEADLINE_MS) ?? 55_000, 120_000);
+  const attemptCapMs = Math.min(positive(env.OPENROUTER_ATTEMPT_MS) ?? Math.max(10_000, 2_000 + length * 100), 120_000);
   const answer = (async () => {
     let status = 502, text = JSON.stringify({ error: { message: "No model answered." } }), used: ModelChoice | null = null;
-    try {
-      for (const model of models) {
+    const started = Date.now();
+    // One attempt's budget: its cap, at most an even slice of what is left, and never less than
+    // 15 s while time remains, so a slow first model cannot starve the backups. With one model
+    // there is no backup to save time for, so it gets the whole deadline.
+    const budgetFor = (modelsLeft: number) => {
+      const remaining = Math.max(0, deadlineMs - (Date.now() - started));
+      return models.length === 1 ? remaining
+        : Math.min(attemptCapMs, remaining, Math.max(15_000, Math.floor(remaining / modelsLeft)));
+    };
+    for (let i = 0; i < models.length; i++) {
+      const model = models[i];
+      if (deadlineMs - (Date.now() - started) <= 0) break;
+      try {
         let b = forwardedBody(body, audio, format, model.id);
-        let res = await send(b);
+        let res = await send(b, AbortSignal.timeout(budgetFor(models.length - i)));
         text = await res.text();
-        if ("language" in b && (res.status === 400 || res.status === 422) && !text.includes("does not exist")) {
-          // The model refused the language: send again and let it guess.
-          const { language: _drop, ...rest } = b;
-          b = rest;
-          res = await send(b);
-          text = await res.text();
-        }
         status = res.status;
         used = model;
+        if ("language" in b && (res.status === 400 || res.status === 422) && !text.includes("does not exist")) {
+          // The model refused the language: send again and let it guess. Out of time instead:
+          // answer 502, not the refusal, so the phone doesn't re-send the whole take as WAV.
+          if (deadlineMs - (Date.now() - started) <= 0) {
+            status = 502;
+            text = JSON.stringify({ error: { message: "No model answered." } });
+            used = null;
+            break;
+          }
+          const { language: _drop, ...rest } = b;
+          b = rest;
+          res = await send(b, AbortSignal.timeout(budgetFor(models.length - i)));
+          text = await res.text();
+          status = res.status;
+          used = model;
+        }
         if (res.ok || !tryAnother(res.status, text)) break;
+      } catch (e) {
+        console.error(`OpenRouter attempt with ${model.id} failed:`, e instanceof Error ? e.message : String(e));
+        status = 502;
+        text = JSON.stringify({ error: { message: "No model answered." } });
+        used = null;
       }
-    } catch (e) {
-      console.error("OpenRouter couldn't be reached:", e instanceof Error ? e.message : String(e));
-      status = 502;
-      text = JSON.stringify({ error: { message: "No model answered." } });
     }
     return { status, text, used };
   })();
