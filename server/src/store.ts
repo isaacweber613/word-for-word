@@ -277,7 +277,8 @@ export function d1Store(db: D1Database): Store {
    * month) is where its time really is, which a retry must use: the account may have changed since the first try.
    */
   const recordingRow = (device: string, recording: string) =>
-    db.prepare("SELECT id, device, month, bucket, grant_id, sub_token, sub_period, held, state, created_at, recording " +
+    // charged too: without it a counted recording looked counted-nothing, so its ID could type a longer one free.
+    db.prepare("SELECT id, device, month, bucket, grant_id, sub_token, sub_period, held, charged, state, created_at, recording " +
       "FROM recording_holds WHERE device = ? AND recording = ?").bind(device, recording).first<HoldRow>();
   /** A row of recording_holds as a Hold; product and who are not needed to count it (settle). */
   const holdOf = (r: HoldRow): Hold => ({ id: r.id, device: r.device, month: r.month, bucket: r.bucket, seconds: r.held,

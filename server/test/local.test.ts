@@ -633,6 +633,20 @@ describe("a local run of the server", () => {
       expect(left!.n).toBe(0);
       server.calls.length = 0;
     });
+
+    it("refuses a longer recording sent under the ID of one it already counted", async () => {
+      // Review 2026-12-11: the row read for a retry left out what it charged, so a counted recording looked like one
+      // that counted nothing, and its ID typed a longer recording for free.
+      const d = deviceId(69), headers = named(d);
+      server.stand.openrouter = async () => Response.json({ text: "hi", usage: { seconds: 20, cost: 20 * 0.1 / 3600 } });
+      expect((await server.fetch("/v1/transcriptions", { method: "POST", headers, body: recording(20) })).status).toBe(200);
+      expect(await server.eventually(() => usage(d), (s) => Math.abs(s - 20) < 1e-6)).toBeCloseTo(20, 6);
+      const longer = await server.fetch("/v1/transcriptions", { method: "POST", headers, body: recording(60) });
+      expect(longer.status).toBe(400);
+      expect(openrouterCalls()).toHaveLength(1);
+      expect(await usage(d)).toBeCloseTo(20, 6);
+      server.calls.length = 0;
+    });
   });
 
   describe("someone who wants to cost Isaac money", () => {
