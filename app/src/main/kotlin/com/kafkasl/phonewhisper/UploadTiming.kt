@@ -25,7 +25,8 @@ class UploadTiming(private val via: String, private val model: String, private v
     private var connectStart = 0L; private var connectMs = -1L
     private var connects = 0; private var connectFailures = 0
     private var tlsStart = 0L; private var tlsMs = -1L; private var beforeTlsMs = -1L
-    private var accountMs = -1L; private var prepareMs = -1L; private var routerMs = -1L
+    private var worker = emptyMap<String, Long>()
+    @Volatile var stoppedNs: Long? = null
     private var sendStart = 0L; private var sendEnd = 0L
     private var bytes = 0L
     private var firstByte = 0L
@@ -52,9 +53,11 @@ class UploadTiming(private val via: String, private val model: String, private v
     override fun responseHeadersStart(call: Call) { if (firstByte == 0L) firstByte = now() }
     override fun responseHeadersEnd(call: Call, response: Response) {
         if (via != "server") return
-        accountMs = response.header("X-Account-Ms")?.toLongOrNull() ?: -1L
-        prepareMs = response.header("X-Prepare-Ms")?.toLongOrNull() ?: -1L
-        routerMs = response.header("X-OpenRouter-Ms")?.toLongOrNull() ?: -1L
+        fun value(name: String) = response.header("X-$name")?.toLongOrNull() ?: -1L
+        worker = mapOf("worker_account_ms" to value("Account-Ms"), "worker_body_ms" to value("Body-Ms"),
+            "worker_prepare_ms" to value("Prepare-Ms"), "worker_reserve_ms" to value("Reserve-Ms"),
+            "client_rtt_ms" to value("Client-Rtt-Ms"), "openrouter_attempts" to value("OpenRouter-Attempts"),
+            "openrouter_headers_ms" to value("OpenRouter-Headers-Ms"), "openrouter_roundtrip_ms" to value("OpenRouter-Ms"))
     }
 
     override fun callEnd(call: Call) = report(null)
@@ -67,9 +70,8 @@ class UploadTiming(private val via: String, private val model: String, private v
             "dns_ms" to dnsMs,
             "connect_ms" to connectMs,
             "before_tls_ms" to beforeTlsMs, "tls_ms" to tlsMs,
-            // Account checks can overlap recording. The router round trip includes network time.
-            "worker_account_ms" to accountMs, "worker_prepare_ms" to prepareMs,
-            "openrouter_roundtrip_ms" to routerMs,
+            "stop_to_send_ms" to (stoppedNs?.takeIf { sendEnd >= it }?.let { ms(it, sendEnd) } ?: -1L),
+            "response_read_ms" to ms(firstByte),
             "reused_connection" to reused,
             "connect_attempts" to connects, "connect_failures" to connectFailures,
             // More than 1 means OkHttp sent the request again, e.g. after a dead connection.
@@ -81,6 +83,6 @@ class UploadTiming(private val via: String, private val model: String, private v
             // From the start of the call to the first byte sent: connecting, or waiting on a stale connection.
             "before_send_ms" to ms(start, if (sendStart != 0L) sendStart else now()),
             "bytes" to bytes,
-            "error" to (error?.javaClass?.simpleName ?: "")))
+            "error" to (error?.javaClass?.simpleName ?: "")) + worker)
     }
 }

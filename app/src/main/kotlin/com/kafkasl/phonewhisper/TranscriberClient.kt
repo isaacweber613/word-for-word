@@ -284,7 +284,7 @@ object TranscriberClient {
         } else {
             builder.post(buildBody(audio, t.model, t.verbatim, t.language, format).toRequestBody("application/json".toMediaType())).build()
         }
-        send(t, timed(t, format, streamed = false).newCall(request), false, rawSent, callback) { retry ->
+        send(t, timedCall(request, t.timing(format)), false, rawSent, callback) { retry ->
             transcribe(retry, audio, format, callback)
         }
     }
@@ -296,6 +296,7 @@ object TranscriberClient {
      * the whole file (kept for a second try), or [cancel].
      */
     class Upload internal constructor(t: Target) {
+        private val timing = t.timing("ogg", streamed = true)
         private val body: StreamBody
         private val call: Call
         @Volatile private var full: ByteArray? = null
@@ -312,7 +313,7 @@ object TranscriberClient {
                 val (before, after) = bodyAround(t, "ogg")
                 StreamBody("application/json".toMediaType(), before, after, base64 = true)
             }
-            call = timed(t, "ogg", streamed = true).newCall(builder.post(body).build())
+            call = timedCall(builder.post(body).build(), timing)
             send(t, call, true, rawSent, ::answered) { retry ->
                 // The model refused the language: the whole file again, letting it guess.
                 val again = full
@@ -324,7 +325,11 @@ object TranscriberClient {
         fun write(page: ByteArray) = body.put(page)
 
         /** Ends the upload; [ogg] is the whole file, for the retry when the model refuses the language. */
-        fun finish(ogg: ByteArray) { full = ogg; body.end() }
+        fun finish(ogg: ByteArray, stoppedNs: Long?) {
+            full = ogg
+            timing.stoppedNs = stoppedNs
+            body.end()
+        }
 
         fun cancel() { body.abort(); call.cancel() }
 
@@ -341,8 +346,11 @@ object TranscriberClient {
     }
 
     /** Each step's time goes to the usage stats (UploadTiming), to find where slow uploads stall. */
-    private fun timed(t: Target, format: String, streamed: Boolean) =
-        client.newBuilder().eventListener(UploadTiming(if (t.viaServer) "server" else "openrouter", t.model, format, streamed)).build()
+    private fun Target.timing(format: String, streamed: Boolean = false) =
+        UploadTiming(if (viaServer) "server" else "openrouter", model, format, streamed)
+
+    private fun timedCall(request: Request, timing: UploadTiming) =
+        client.newBuilder().eventListener(timing).build().newCall(request)
 
     /** Answers that mean raw Ogg isn't taken (a server from before it, or a proxy in front): the whole file goes again as JSON. */
     private val RAW_REJECTED = setOf(405, 415, 501)

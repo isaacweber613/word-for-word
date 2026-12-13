@@ -9,7 +9,7 @@ import java.io.ByteArrayOutputStream
  */
 object OggWriter {
     private const val SERIAL = 0x57464f57 // "WFOW"
-    private const val PACKETS_PER_PAGE = 50 // about a second of 20 ms packets
+    private const val PACKETS_PER_PAGE = 10 // 200 ms, about 600 bytes at 24 kbit/s
 
     /** [packets] are raw Opus packets; [preSkip] is in 48 kHz samples; [inputRate] is informational. */
     fun write(packets: List<ByteArray>, preSkip: Int, inputRate: Int, channels: Int = 1): ByteArray {
@@ -39,7 +39,7 @@ object OggWriter {
 
         fun add(packet: ByteArray) {
             val need = packet.size / 255 + 1
-            // Up to a second of packets per page, and never more than a page's 255 segments.
+            // Start short uploads early and keep the last page small.
             if (pending.size >= PACKETS_PER_PAGE || segs + need > 255) flush(last = false)
             pending.add(packet); segs += need
         }

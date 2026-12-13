@@ -14,7 +14,8 @@ CONFIG = HOME / "timing.json"
 FIELDS = """$app_version live seconds sent_seconds compress_ms model method reason http_code
 via streamed total_ms dns_ms before_tls_ms tls_ms connect_ms connect_attempts connect_failures
 reused_connection before_send_ms send_attempts send_ms wait_ms worker_account_ms
-worker_prepare_ms openrouter_roundtrip_ms error""".split()
+worker_prepare_ms openrouter_roundtrip_ms error stop_to_text_ms stop_to_result_ms mic_drain_ms
+stop_to_send_ms response_read_ms worker_body_ms worker_reserve_ms client_rtt_ms openrouter_attempts openrouter_headers_ms""".split()
 EVENTS = ["recording_started", "recording_canceled", "warm_timing", "upload_timing",
           "transcribed", "transcription_failed", "text_inserted"]
 
@@ -156,12 +157,17 @@ def report(rows):
     elif start and str(start.get("live")).lower() == "true":
         lines.append("Live dictation. Pieces may be inserted during speech.")
     elif start and done and typed and "seconds" in done:
-        # Android reports audio duration rounded to 0.1 s. Stop itself isn't logged.
-        stop = start["at"] + round(float(done["seconds"]) * 1000)
+        # Older builds only reported audio duration rounded to 0.1 s.
+        measured = int(typed.get("stop_to_text_ms", -1))
+        stop = typed["at"] - measured if measured >= 0 else start["at"] + round(float(done["seconds"]) * 1000)
         wait = typed["at"] - stop
         if wait >= 0:
-            lines.append(f"Estimated stop to text: {wait} ms. Recorded {done['seconds']} s. "
+            lines.append(f"{'Measured' if measured >= 0 else 'Estimated'} stop to text: {wait} ms. Recorded {done['seconds']} s. "
                          f"Text event {local(typed['at'])} ({typed.get('method', '?')}).")
+            result = int(done.get("stop_to_result_ms", -1))
+            if 0 <= result <= measured:
+                lines.append(f"Last microphone read and handoff {done.get('mic_drain_ms', '?')} ms. "
+                             f"Stop to result {result} ms, then {measured-result} ms to insert.")
         else:
             stop = None
     if stop is None and rows[-1]["event"] not in ("recording_canceled", "transcription_failed"):
@@ -197,9 +203,14 @@ def report(rows):
             lines.append(f"  Error: {r['error']}")
         if warm:
             continue
+        if num("response_read_ms") >= 0:
+            lines.append(f"  Reading reply {val('response_read_ms')} ms.")
         lines.append(f"  Before sending {val('before_send_ms')} ms, sending {val('send_ms')} ms "
                      f"(can overlap speech), waiting for reply {val('wait_ms')} ms.")
-        if stop and len(uploads) == 1 and min(num(k) for k in ("total_ms", "before_send_ms", "send_ms")) >= 0:
+        if stop and len(uploads) == 1 and 0 <= num("stop_to_send_ms") <= measured:
+            sent = num("stop_to_send_ms")
+            lines.append(f"  After stop: {sent} ms through final send, {measured-sent} ms until text.")
+        elif stop and len(uploads) == 1 and min(num(k) for k in ("total_ms", "before_send_ms", "send_ms")) >= 0:
             send = r["at"] - num("total_ms") + num("before_send_ms")
             sent = send + num("send_ms")
             if stop <= sent <= typed["at"]:
@@ -209,6 +220,14 @@ def report(rows):
         if min(num(k) for k in keys) >= 0:
             lines.append(f"  Cloudflare account {val(keys[0])} ms (may overlap upload), "
                          f"preparation {val(keys[1])} ms. OpenRouter round trip {val(keys[2])} ms.")
+            if num("worker_reserve_ms") >= 0:
+                lines.append(f"  Worker reading upload {val('worker_body_ms')} ms (may include speech). "
+                             f"Reservation within preparation {val('worker_reserve_ms')} ms. "
+                             f"Phone to edge TCP round-trip estimate {val('client_rtt_ms')} ms (not additive).")
+            headers = num("openrouter_headers_ms")
+            if 0 <= headers <= num(keys[2]):
+                lines.append(f"  OpenRouter attempts {val('openrouter_attempts')}, {headers} ms through final headers, "
+                             f"{num(keys[2])-headers} ms reading final body.")
             details = router_details(r)
             if details:
                 lines.append(details)

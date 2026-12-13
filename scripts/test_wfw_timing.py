@@ -12,6 +12,18 @@ def event(at, name, **props):
 
 
 class Timings(TestCase):
+    def test_measured_stop_overrides_rounded_audio_and_nested_times_do_not_add(self):
+        rows = [event(0, "recording_started"),
+                event(1700, "upload_timing", worker_account_ms=40, worker_body_ms=970,
+                      worker_prepare_ms=35, worker_reserve_ms=34, wait_ms=650, client_rtt_ms=60, stop_to_send_ms=19,
+                      openrouter_roundtrip_ms=320, openrouter_headers_ms=315, openrouter_attempts=1),
+                event(1701, "transcribed", seconds=1, mic_drain_ms=5, stop_to_result_ms=670),
+                event(1710, "text_inserted", stop_to_text_ms=679)]
+        report = timing.report(rows)
+        for part in ("Measured stop to text: 679 ms", "9 ms to insert", "5 ms reading final body",
+                     "19 ms through final send, 660 ms until text", "Reservation within preparation 34 ms", "At least 255 ms"):
+            self.assertIn(part, report)
+
     def test_streaming_and_warmup_not_added_to_wait(self):
         rows = [event(0, "recording_started"),
                 event(500, "warm_timing", total_ms=500, reused_connection=True),

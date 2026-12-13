@@ -83,6 +83,8 @@ object CloudTranscription {
         internal val target: TranscriberClient.Target
         internal val stream: OggOpus.Stream?
         @Volatile internal var upload: TranscriberClient.Upload? = null
+        internal var stoppedNs: Long? = null
+        internal var drainMs = -1L
         @Volatile private var canceled = false
 
         init {
@@ -187,7 +189,9 @@ object CloudTranscription {
                 "backup_model" to (used != picked), "free_minutes" to (deviceId != null),
                 // How long the phone took to shrink the recording after the stop, and how much of it
                 // went (the rest was long pauses cut down).
-                "compress_ms" to compressMs, "sent_seconds" to sentSeconds))
+                "compress_ms" to compressMs, "sent_seconds" to sentSeconds,
+                "mic_drain_ms" to (take?.drainMs ?: -1),
+                "stop_to_result_ms" to (take?.stoppedNs?.let { (System.nanoTime() - it) / 1_000_000 } ?: -1)))
             callback(Outcome(text, used, picked.takeIf { it != used }, null))
         }
 
@@ -230,7 +234,7 @@ object CloudTranscription {
             ogg = if (stream != null) stream.finish() else OggOpus.encode(wav, bitRate)
             compressMs = (System.nanoTime() - t) / 1_000_000
             if (stream != null && ogg != null) sentSeconds = Math.round(stream.samplesKept / 1600.0) / 10.0
-            take?.upload?.let { up -> ogg?.let { up.finish(it); streamed = up } ?: up.cancel() }
+            take?.upload?.let { up -> ogg?.let { up.finish(it, take.stoppedNs); streamed = up } ?: up.cancel() }
             Log.i(TAG, "Compressed $pcmBytes bytes to ${ogg?.size ?: 0} in $compressMs ms (${sentSeconds} s of $seconds s sent)")
             if (deviceId != null) {
                 // Usually saved long ago; only the first recording on a phone waits for Google Play here.

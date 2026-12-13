@@ -112,6 +112,7 @@ class WhisperAccessibilityService : AccessibilityService() {
     private var layoutParams: WindowManager.LayoutParams? = null
     private var feedbackLayoutParams: WindowManager.LayoutParams? = null
     private var audioRecord: AudioRecord? = null
+    private var micReader: Thread? = null
     private var pcmStream: ByteArrayOutputStream? = null
     /** The same recording, trimmed, compressed and uploaded while it records (cloud takes only, see CloudTranscription.Take). */
     private var dictation: CloudTranscription.Take? = null
@@ -1035,8 +1036,9 @@ class WhisperAccessibilityService : AccessibilityService() {
         buzz()
 
         // Only this recording's microphone and buffers, so a quick stop and start never mixes two recordings.
-        thread {
-            val buf = ByteArray(bufSize)
+        micReader = thread {
+            // Bound the last blocking read to one 20 ms Opus frame. Keep the full hardware buffer.
+            val buf = ByteArray(if (cloud == null) bufSize else minOf(bufSize, SAMPLE_RATE * 2 / 50))
             // Debug builds only: a 16 kHz PCM file at files/fake-mic.pcm stands in for what the
             // microphone hears, at the microphone's pace, so emulator tests can dictate real speech.
             val fakeMic = if (BuildConfig.DEBUG) File(filesDir, "fake-mic.pcm").takeIf { it.exists() }?.inputStream() else null
@@ -1069,7 +1071,25 @@ class WhisperAccessibilityService : AccessibilityService() {
     }
 
     private fun stopAndTranscribe() {
+        val stopped = System.nanoTime()
         state = State.TRANSCRIBING
+        val cloud = dictation
+        dictation = null
+        if (cloud != null) {
+            // Drain the last read before closing the stream. Upload can finish while Android
+            // releases the microphone and the main thread updates the button.
+            val out = pcmStream!!
+            pcmStream = null
+            val reader = micReader
+            cloud.stoppedNs = stopped
+            thread {
+                reader?.join()
+                cloud.drainMs = (System.nanoTime() - stopped) / 1_000_000
+                val pcm = out.toByteArray()
+                if (pcm.size >= 32000 / 3) transcribeApi(pcm, cloud)
+                else { cloud.cancel(); handler.post { tooShort(pcm) } }
+            }
+        }
         stopPulse()
         buzz()
         setAppearance(COLOR_BUSY)
@@ -1078,6 +1098,8 @@ class WhisperAccessibilityService : AccessibilityService() {
         audioRecord?.stop()
         audioRecord?.release()
         audioRecord = null
+
+        if (cloud != null) return
 
         val el = eleven
         if (el != null) {
@@ -1099,17 +1121,13 @@ class WhisperAccessibilityService : AccessibilityService() {
 
         val pcm = pcmStream?.toByteArray() ?: ByteArray(0)
         pcmStream = null
-        val cloud = dictation
-        dictation = null
-        if (pcm.size < 32000 / 3) cloud?.cancel()
-
-        if (pcm.isEmpty()) { reset("No audio was recorded. Check that the microphone isn't in use by another app."); return }
-        // 16 kHz, 16-bit mono = 32,000 bytes per second
-        if (pcm.size < 32000 / 3) { reset("Recording too short. Tap, speak, then tap again."); return }
-
-        // This fork is cloud-only; on-phone models aren't shipped.
-        if (yiddishTake) transcribeYiddish(pcm) else transcribeApi(pcm, cloud)
+        if (pcm.size < 32000 / 3) tooShort(pcm)
+        else if (yiddishTake) transcribeYiddish(pcm) else transcribeApi(pcm)
     }
+
+    private fun tooShort(pcm: ByteArray) = reset(if (pcm.isEmpty())
+        "No audio was recorded. Check that the microphone isn't in use by another app."
+        else "Recording too short. Tap, speak, then tap again.")
 
     /** The X while recording: stops the microphone and throws the recording away (Isaac, 2026-12-01). */
     private fun cancelRecording() {
@@ -1333,7 +1351,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         CloudTranscription.send(this, pcm, cloud) { o ->
             if (o.text != null) {
                 o.notice?.let { showFeedback(it, 4000) }
-                handleTranscriptionResult(o.text, o.model, pcm)
+                handleTranscriptionResult(o.text, o.model, pcm, cloud?.stoppedNs)
             } else {
                 failTranscription(pcm, o.model, o.failure!!)
             }
@@ -1354,7 +1372,7 @@ class WhisperAccessibilityService : AccessibilityService() {
     }
 
     /** [usedModel] is the model that wrote [text], saved with it in history; [pcm] is the recording. */
-    private fun handleTranscriptionResult(text: String?, usedModel: String? = null, pcm: ByteArray? = null) {
+    private fun handleTranscriptionResult(text: String?, usedModel: String? = null, pcm: ByteArray? = null, stoppedNs: Long? = null) {
         if (text.isNullOrBlank()) {
             handler.post {
                 toast("No speech detected")
@@ -1392,7 +1410,7 @@ class WhisperAccessibilityService : AccessibilityService() {
             if (apiKey.isBlank()) {
                 handler.post {
                     toast("Post-processing needs API key. Using raw text.")
-                    injectText(text)
+                    injectText(text, stoppedNs)
                     state = State.IDLE
                     setBusy(false)
                     setAppearance(COLOR_IDLE)
@@ -1405,9 +1423,9 @@ class WhisperAccessibilityService : AccessibilityService() {
             PostProcessor.process(text, prompt, apiKey) { result ->
                 handler.post {
                     if (result.text != null && result.text.isNotBlank()) {
-                        injectText(result.text)
+                        injectText(result.text, stoppedNs)
                     } else {
-                        injectText(text)
+                        injectText(text, stoppedNs)
                         showFeedback("Cleanup failed. Inserted your exact words.", 3000)
                     }
                     state = State.IDLE
@@ -1417,7 +1435,7 @@ class WhisperAccessibilityService : AccessibilityService() {
             }
         } else {
             handler.post {
-                injectText(text)
+                injectText(text, stoppedNs)
                 state = State.IDLE
                 setBusy(false)
                 setAppearance(COLOR_IDLE)
@@ -1441,10 +1459,12 @@ class WhisperAccessibilityService : AccessibilityService() {
      * or no box has the cursor) it sets the box's text directly, and only when no box accepts
      * that (for example, Termux's terminal) does it copy to the clipboard and paste, saying so.
      */
-    private fun injectText(text: String) {
+    private fun injectText(text: String, stoppedNs: Long? = null) {
+        fun inserted(method: String) = Analytics.track("text_inserted", mapOf("method" to method,
+            "stop_to_text_ms" to (stoppedNs?.let { (System.nanoTime() - it) / 1_000_000 } ?: -1)))
         if (typeLikeKeyboard(text)) {
             Log.i(TAG, "Text typed like a keyboard")
-            Analytics.track("text_inserted", mapOf("method" to "keyboard"))
+            inserted("keyboard")
             return
         }
 
@@ -1457,7 +1477,7 @@ class WhisperAccessibilityService : AccessibilityService() {
             for (candidate in candidates) {
                 if (trySetText(candidate, text)) {
                     typed = true
-                    checkTextLanded(candidate, text)
+                    checkTextLanded(candidate, text, ::inserted)
                     break
                 }
             }
@@ -1469,7 +1489,7 @@ class WhisperAccessibilityService : AccessibilityService() {
                 for (candidate in candidates) {
                     if (tryPaste(candidate)) { pasted = true; break }
                 }
-                Analytics.track("text_inserted", mapOf("method" to if (pasted) "pasted" else "clipboard_only"))
+                inserted(if (pasted) "pasted" else "clipboard_only")
                 if (pasted) showFeedback("Pasted (this box doesn't accept typed text)", 3000)
                 else showCopiedInstead()
             }
@@ -1518,17 +1538,17 @@ class WhisperAccessibilityService : AccessibilityService() {
      * aren't there, they go to the clipboard with the usual message, never lost without a word.
      * It never types them a second time.
      */
-    private fun checkTextLanded(node: AccessibilityNodeInfo, text: String) {
+    private fun checkTextLanded(node: AccessibilityNodeInfo, text: String, inserted: (String) -> Unit) {
         try {
             // The box is gone (the screen changed) or hides what's in it: nothing to check.
             if (!node.refresh() || node.isPassword) {
-                Analytics.track("text_inserted", mapOf("method" to "typed"))
+                inserted("typed")
                 return
             }
             val now = if (isPlaceholder(node)) "" else node.text?.toString().orEmpty()
             val landed = now.contains(text.trim())
             Log.i(TAG, "Typed text in the box => $landed (textLength=${now.length})")
-            Analytics.track("text_inserted", mapOf("method" to if (landed) "typed" else "typed_dropped"))
+            inserted(if (landed) "typed" else "typed_dropped")
             if (!landed) copyInstead(text)
         } catch (e: Exception) {
             Log.w(TAG, "Couldn't check the typed text", e)

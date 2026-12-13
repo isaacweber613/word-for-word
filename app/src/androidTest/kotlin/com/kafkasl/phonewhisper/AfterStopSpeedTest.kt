@@ -10,6 +10,8 @@ import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONObject
+import okio.buffer
+import okio.source
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -96,6 +98,7 @@ class AfterStopSpeedTest {
             val done = CountDownLatch(1)
             var outcome: CloudTranscription.Outcome? = null
             val stoppedAt = System.nanoTime()
+            take.stoppedNs = stoppedAt
             CloudTranscription.send(context, pcm, take) { outcome = it; done.countDown() }
             assertTrue("no answer", done.await(30, TimeUnit.SECONDS))
             assertEquals("Hi Sarah.", outcome?.text)
@@ -103,6 +106,10 @@ class AfterStopSpeedTest {
             assertEquals("the upload is the compressed recording", "ogg", audio.getString("format"))
             assertValidOggOpus(Base64.decode(audio.getString("data"), Base64.DEFAULT))
             report("Body fully received %.1f ms after the stop".format((server.postReceived - stoppedAt) / 1e6))
+            if (CloudTranscription.uploadWhileRecording) {
+                assertTrue("audio must arrive during speech", server.postStarted < stoppedAt)
+                report("Streaming stop to last byte %.1f ms".format((server.postReceived - stoppedAt) / 1e6))
+            }
             return (server.postStarted - stoppedAt) / 1e6
         }
 
@@ -209,6 +216,14 @@ class AfterStopSpeedTest {
         assertTrue("stop to upload started took %.1f ms, limit %.0f ms".format(stopToSentMs, LIMIT_MS), stopToSentMs < LIMIT_MS)
     }
 
+    @Test fun streamingSendsDuringSpeechAndPreservesTheCompleteRecording() {
+        CloudTranscription.uploadWhileRecording = true
+        try {
+            val take = CloudTranscription.begin(context)
+            dictate(take, record(take::write))
+        } finally { CloudTranscription.uploadWhileRecording = false }
+    }
+
     /**
      * A tiny HTTP server on the phone that notes when a POST's first byte arrives. Answers HEAD
      * (CloudTranscription.warm) with 404 and a POST with a transcript, on a kept-alive connection.
@@ -230,22 +245,24 @@ class AfterStopSpeedTest {
         }
 
         private fun serve(client: Socket) {
-            val input = client.getInputStream().buffered()
+            val input = client.source().buffer()
             val output = client.getOutputStream()
-            while (true) {
-                val first = input.read()
-                if (first < 0) return
+            while (!input.exhausted()) {
                 val arrived = System.nanoTime()
-                val head = StringBuilder().append(first.toChar())
-                while (!head.endsWith("\r\n\r\n")) {
-                    val c = input.read(); if (c < 0) return; head.append(c.toChar())
-                }
-                val length = Regex("(?i)content-length: *(\\d+)").find(head)?.groupValues?.get(1)?.toInt() ?: 0
-                val body = ByteArray(length)
-                var got = 0
-                while (got < length) { val n = input.read(body, got, length - got); if (n < 0) return; got += n }
-                val reply = if (head.startsWith("POST")) {
-                    postStarted = arrived; postReceived = System.nanoTime(); postBody = String(body)
+                val post = input.readUtf8LineStrict().startsWith("POST")
+                val headers = generateSequence { input.readUtf8LineStrict().takeIf { it.isNotEmpty() } }
+                    .associate { it.substringBefore(':').lowercase() to it.substringAfter(':').trim() }
+                val reply = if (post) {
+                    postStarted = arrived
+                    postBody = headers["content-length"]?.let { input.readUtf8(it.toLong()) } ?: buildString {
+                        while (true) {
+                            val n = input.readUtf8LineStrict().toLong(16)
+                            append(input.readUtf8(n))
+                            input.readUtf8LineStrict()
+                            if (n == 0L) break
+                        }
+                    }
+                    postReceived = System.nanoTime()
                     val json = """{"text":"Hi Sarah."}"""
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${json.length}\r\n\r\n$json"
                 } else "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"

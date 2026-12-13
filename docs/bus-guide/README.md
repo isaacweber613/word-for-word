@@ -74,9 +74,12 @@ Supply it through `WFW_POSTHOG_KEY` or save the Windows `ConvertFrom-SecureStrin
 Pair once with a known upload using `python -I scripts/wfw_timing.py --link PROJECT_ID ISO_TIMESTAMP TOTAL_MS`.
 Use the time of the upload_timing event with a UTC offset and its total_ms. Pairing requires one matching installation.
 
-The app logs events without a shared recording ID. The report groups them by time and estimates the stop from
-recording start plus audio duration rounded to tenths of a second. Check for missing events before drawing conclusions.
+The report groups events by time. Normal cloud dictation measures from the stop handler to the last send,
+the result, and the keyboard operation on a monotonic clock. Older events use the recording start plus rounded
+audio duration. Check for missing events before drawing conclusions. The keyboard event measures the insertion
+call, not the destination app's next screen redraw.
 Warm-up runs in parallel. Account checks may overlap the upload. OpenRouter round trip includes transit and provider time.
+Reservation is part of preparation. The TCP round-trip estimate is context, never an extra interval to add.
 The unexplained portion is a lower bound and cannot identify the network operator responsible.
 
 ## Handover Guide Navigation

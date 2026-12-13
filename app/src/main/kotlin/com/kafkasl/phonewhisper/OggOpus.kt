@@ -98,7 +98,9 @@ object OggOpus {
             return piece
         }
 
-        private val worker = thread(name = "opus-stream") {
+        init { thread(name = "opus-stream", block = ::encodeStream) }
+
+        private fun encodeStream() {
             var encoder: Encoder? = null
             try {
                 val e = Encoder(bitRate) { bytes ->
@@ -120,8 +122,9 @@ object OggOpus {
             } catch (e: Exception) {
                 Log.w(TAG, "Couldn't compress while recording; compressing after", e)
             } finally {
-                encoder?.release()
+                // Publish the finished file immediately. Codec shutdown may block on Android.
                 synchronized(lock) { stopped = true; lock.notifyAll() }
+                encoder?.release()
             }
         }
 
@@ -131,7 +134,11 @@ object OggOpus {
          * Waits for the last pieces and returns the whole Ogg file, or null if compressing failed or
          * the gate let nothing through (it heard no speech). The last page goes to [pages] first.
          */
-        fun finish(): ByteArray? { queue.put(end); worker.join(); return result }
+        fun finish(): ByteArray? = synchronized(lock) {
+            queue.put(end)
+            while (!stopped) lock.wait()
+            result
+        }
 
         fun cancel() {
             canceled = true

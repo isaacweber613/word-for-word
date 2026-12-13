@@ -31,7 +31,7 @@ class OggWriterTest {
     @Test fun `writes head, tags and audio pages with valid checksums and positions`() {
         val ogg = OggWriter.write(List(120) { packet(80) }, preSkip = 312, inputRate = 16000)
         val p = pages(ogg)
-        assertEquals(2 + 3, p.size) // head, tags, then 50 + 50 + 20 packets
+        assertEquals(2 + 12, p.size) // head, tags, then 12 pages of 10 packets
         for ((_, page) in p) {
             val zeroed = page.copyOf().also { for (k in 22..25) it[k] = 0 }
             val crc = OggWriter.crc(zeroed)
@@ -41,5 +41,16 @@ class OggWriterTest {
         assertEquals(312L + 120 * 960, granule(p.last().second))
         assertEquals(0x04, p.last().second[5].toInt()) // end of stream
         assertEquals(0x02, p.first().second[5].toInt()) // start of stream
+    }
+
+    @Test fun `a short word starts uploading before stop and retains the last packet`() {
+        val parts = mutableListOf<ByteArray>()
+        val writer = OggWriter.Pages(16000) { parts.add(it) }
+        repeat(11) { writer.add(packet(60)) }
+        assertEquals(1, parts.size)
+        assertEquals(312L + 10 * 960, granule(pages(parts.first()).last().second))
+        writer.finish()
+        assertEquals(2, parts.size)
+        assertEquals(312L + 11 * 960, granule(parts.last()))
     }
 }
