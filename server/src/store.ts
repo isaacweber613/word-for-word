@@ -221,14 +221,14 @@ export function d1Store(db: D1Database): Store {
   /**
    * For account's batch: gives back, once, what [device]'s holds in [h]'s table made before [before] (ms) still hold, on
    * the counter each is held on, and marks them expired (settleTake and settle still count one whose result comes). For
-   * recordings, also deletes the settled rows of recordings named by the phone that no retry can still mean.
+   * recordings, settled rows are pruned separately in account even when nothing expired.
    */
   const expire = (h: Holds, device: string, before: number) => {
     const stale = (bucket: string, cols = "1") => `SELECT ${cols} FROM ${h.table} WHERE device = ?1 AND state = 'held' ` +
       `AND created_at < ?2 AND bucket = '${bucket}'`;
     const sum = (bucket: string, match: string) => `(SELECT sum(held) FROM ${h.table} WHERE device = ?1 AND state = 'held' ` +
       `AND created_at < ?2 AND bucket = '${bucket}' AND ${match})`;
-    const statements = [
+    return [
       db.prepare(`UPDATE usage SET seconds = seconds - ${sum("free", "month = usage.month")} ` +
         `WHERE device = ?1 AND month IN (${stale("free", "month")})`),
       db.prepare(`UPDATE grant_usage SET seconds = seconds - ${sum("grant", "grant_id = grant_usage.grant_id AND month = grant_usage.month")} ` +
@@ -239,12 +239,6 @@ export function d1Store(db: D1Database): Store {
       db.prepare(`UPDATE credit SET seconds = seconds + ${sum("credit", "1")} WHERE device = ?1 AND EXISTS (${stale("credit")})`),
       db.prepare(`UPDATE ${h.table} SET state = 'expired' WHERE device = ?1 AND state = 'held' AND created_at < ?2`),
     ].map((s) => s.bind(device, before));
-    // A settled row of a recording the phone named is kept for the same recording sent again (RECORDING_REUSE_MS), then
-    // deleted here. Rows from before the phone named them (recording null) are kept as before, until their settle.
-    if (h.table === "recording_holds") statements.push(
-      db.prepare("DELETE FROM recording_holds WHERE device = ?1 AND state = 'settled' AND recording IS NOT NULL " +
-        "AND settled_at < ?2").bind(device, before - RECORDING_REUSE_MS));
-    return statements;
   };
   /** The counter statement of a recording's hold (claim), or null when [h] can't be held on its bucket. */
   const holdCounter = (h: Hold, limit: number | null) =>
@@ -293,7 +287,7 @@ export function d1Store(db: D1Database): Store {
     ? { kind: "settled", seconds: r.held } : { kind: "reused", hold: holdOf(r), charged: r.charged };
   return {
     async account(device, month, code, stale) {
-      // One round trip for everything a recording needs, with the phone's expired holds given back first.
+      // One round trip unless a previous Worker died with a hold outstanding.
       const reads = [
         db.prepare("SELECT seconds FROM usage WHERE device = ? AND month = ?").bind(device, month),
         db.prepare("SELECT tier, models FROM models"),
@@ -309,14 +303,24 @@ export function d1Store(db: D1Database): Store {
           "LEFT JOIN grant_usage u ON u.grant_id = g.id AND u.month = ? WHERE g.code = ? OR g.device = ? " +
           "ORDER BY g.device IS NULL DESC LIMIT 1").bind(month, code ?? "", device),
       ];
-      const expired = stale == null ? [] : [...expire(TAKES, device, stale.takes), ...expire(RECORDINGS, device, stale.recordings)];
       let results: D1Result[];
       try {
-        results = (await db.batch([...expired, ...reads])).slice(expired.length);
+        results = await db.batch(stale == null ? reads : [...reads,
+          db.prepare("DELETE FROM recording_holds WHERE device = ?1 AND state = 'settled' AND recording IS NOT NULL " +
+            "AND settled_at < ?2").bind(device, stale.recordings - RECORDING_REUSE_MS),
+          db.prepare("SELECT 1 FROM recording_holds WHERE device = ?1 AND state = 'held' AND created_at < ?2 " +
+            "UNION ALL SELECT 1 FROM yiddish_takes WHERE device = ?1 AND state = 'held' AND created_at < ?3 LIMIT 1")
+            .bind(device, stale.recordings, stale.takes),
+        ]);
+        // Recheck and refund atomically with a fresh balance. A concurrent settlement wins only once.
+        if (stale && results[reads.length + 1].results.length) {
+          results = (await db.batch([...expire(TAKES, device, stale.takes),
+            ...expire(RECORDINGS, device, stale.recordings), ...reads])).slice(-reads.length);
+        }
       } catch (e) {
         // A database without yiddish_takes or recording_holds yet, or without the columns added to recording_holds
         // (schema.sql, both added before the deploy) gives none back.
-        if (!expired.length || (!noTable(e) && !noColumn(e))) throw e;
+        if (!stale || (!noTable(e) && !noColumn(e))) throw e;
         results = await db.batch(reads);
       }
       const [free, models, sub, credit, grant] = results;

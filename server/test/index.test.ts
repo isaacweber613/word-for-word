@@ -150,6 +150,21 @@ function transcribe(seconds: number, extra: Record<string, unknown> = {}, header
 const ok = (async () => Response.json({ text: "hello" })) as unknown as typeof fetch;
 
 describe("transcription server", () => {
+  it("skips refund updates normally and honors a settlement between the stale check and refund", async () => {
+    const db = sqliteD1(), store = d1Store(db), month = monthOf(now);
+    const hold: Hold = { id: "one", device, month, bucket: "free", seconds: 10, at: 10, sub: null };
+    await store.claim(hold, 1800);
+    const batch = vi.spyOn(db, "batch");
+    const account = (at: number) => store.account(device, month, null, { takes: at, recordings: at });
+    expect((await account(10)).freeUsed).toBe(10);
+    expect(batch).toHaveBeenCalledOnce();
+    expect(batch.mock.calls[0][0]).toHaveLength(7);
+    const pending = account(11);
+    await store.settle(hold, 4);
+    expect((await pending).freeUsed).toBe(4);
+    expect((await account(12)).freeUsed).toBe(4);
+  });
+
   it("measures audio length from the WAV", () => {
     expect(audioLength(audio(10), "wav")).toBeCloseTo(10, 5);
   });
