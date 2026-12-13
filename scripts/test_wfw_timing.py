@@ -1,4 +1,7 @@
 """Run with python -m unittest discover -s scripts -p test_wfw_timing.py."""
+import json
+import tempfile
+from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 import wfw_timing as timing
@@ -53,3 +56,16 @@ class Timings(TestCase):
     def test_link_refuses_ambiguous_installation(self, query):
         with self.assertRaisesRegex(SystemExit, "No unique installation"):
             timing.link("1", "2020-01-01T01:00:00Z", "900")
+
+    def test_router_details_only_for_matching_upload(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(timing, "HOME", Path(tmp)):
+            upload = event(123, "upload_timing", total_ms=700, openrouter_roundtrip_ms=490)
+            path = Path(tmp) / "router" / f"{upload['at']}.json"
+            path.parent.mkdir()
+            info = dict(routingMs=350, providerMs=100, provider="Azure", uploadMs=700, roundTripMs=490)
+            path.write_text(json.dumps(info))
+            self.assertIn("40 ms outside", timing.router_details(upload))
+            for change in ({"uploadMs": 701}, {"roundTripMs": 491}, {"providerMs": 141},
+                           {"routingMs": None}, {"provider": "invalid\nvalue"}):
+                path.write_text(json.dumps({**info, **change}))
+                self.assertIsNone(timing.router_details(upload))

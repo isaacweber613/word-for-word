@@ -50,7 +50,23 @@
 Run `wfw-time` on the configured Windows PC, or `python -I scripts/wfw_timing.py` with Python 3.11+.
 Use `-n 3` for the last three reports or `--json` for the underlying timing fields.
 The command makes one read-only PostHog query. Check the timestamp since individual events can arrive minutes apart.
+Use `wfw-time --at 12:00:04` for a specific start time today or pass an ISO date and time with an offset.
 A reinstall changes the anonymous installation ID and requires pairing again.
+
+For an unusually long OpenRouter round trip, use the signed-in Chrome extension in the Codex Node REPL.
+After setting up the documented Chrome binding, run this from the repository root, substituting the recording start time.
+Omit the second argument for the latest recording.
+
+```js
+const timingReader = await import("./scripts/wfw_router.mjs")
+nodeRepl.write(await timingReader.inspect(chrome, "12:00:04"))
+```
+
+This reads the OpenRouter Logs detail panel, checks the request time, model, duration and provider response,
+and saves only timing figures and the provider name under `~/.config/word-for-word/router/`.
+Run `wfw-time --at 12:00:04` again to see the breakdown. The ordinary terminal command reads existing results,
+and the signed-in helper supplies new ones. The app doesn't log OpenRouter generation IDs, so this is a time-based
+match. Ambiguous requests, retries and missing metrics are left unattributed.
 
 For a new setup, use a US PostHog personal key limited to the project and `query:read`.
 Supply it through `WFW_POSTHOG_KEY` or save the Windows `ConvertFrom-SecureString` output as

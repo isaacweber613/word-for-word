@@ -73,17 +73,23 @@ def link(project, when, duration):
     print("Linked one installation.")
 
 
-def fetch(count):
+def fetch(count, at=None):
     config = json.loads(CONFIG.read_text(encoding="utf-8-sig"))
     install = config["installation"]
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", install):
         raise SystemExit("Invalid installation ID.")
     columns = ", ".join("properties." + k for k in FIELDS)
+    window = ""
+    if at is not None:
+        # Pick starts in the requested second, even when the recording is no longer recent.
+        lower = datetime.fromtimestamp(at / 1000, timezone.utc).replace(tzinfo=None)
+        window = f"AND timestamp >= '{lower}'"
+    direction = "ASC" if at is not None else "DESC"
     rows = query(config["project"], f"""SELECT toString(timestamp), event, {columns}
         FROM events WHERE distinct_id = '{install}' AND event IN {tuple(EVENTS)}
-        AND timestamp <= now() ORDER BY timestamp DESC LIMIT {max(40, count * 10)}""")
+        AND timestamp <= now() {window} ORDER BY timestamp {direction} LIMIT {max(40, count * 10)}""")
     events = []
-    for timestamp, event, *values in reversed(rows):
+    for timestamp, event, *values in (rows if at is not None else reversed(rows)):
         at = datetime.fromisoformat(timestamp)
         if at.tzinfo is None:
             at = at.replace(tzinfo=timezone.utc)
@@ -112,6 +118,27 @@ def groups(events):
 
 def local(ms):
     return datetime.fromtimestamp(ms / 1000).astimezone().isoformat(timespec="milliseconds")
+
+
+def router_details(upload):
+    # A local, timing-only result from the signed-in Chrome helper. Never trust a
+    # different phone/request with the same clock time.
+    path = HOME / "router" / f"{upload['at']}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if (data["uploadMs"] != upload["total_ms"] or
+                data["roundTripMs"] != upload["openrouter_roundtrip_ms"]):
+            return None
+        routing, provider = data["routingMs"], data["providerMs"]
+        if not all(type(v) is int and v >= 0 for v in (routing, provider)):
+            return None
+        remainder = int(data["roundTripMs"]) - routing - provider
+        if remainder < 0 or not re.fullmatch(r"[a-zA-Z0-9 ._-]+", data["provider"]):
+            return None
+        return (f"  OpenRouter routing {routing} ms, {data['provider']} provider {provider} ms, "
+                f"{remainder} ms outside those measurements within the round trip.")
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def report(rows):
@@ -182,6 +209,9 @@ def report(rows):
         if min(num(k) for k in keys) >= 0:
             lines.append(f"  Cloudflare account {val(keys[0])} ms (may overlap upload), "
                          f"preparation {val(keys[1])} ms. OpenRouter round trip {val(keys[2])} ms.")
+            details = router_details(r)
+            if details:
+                lines.append(details)
             if num("wait_ms") >= 0:
                 unexplained = max(0, num("wait_ms") - sum(num(k) for k in keys))
                 lines.append(f"  At least {unexplained} ms of reply wait unexplained.")
@@ -192,13 +222,31 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--link", nargs=3, metavar=("PROJECT", "UPLOAD_TIME", "TOTAL_MS"))
     parser.add_argument("-n", "--count", type=int, default=1, help="number of recent dictations")
+    parser.add_argument("--at", help="recording start as HH:MM:SS today or ISO date and time (local by default)")
     parser.add_argument("--json", action="store_true", help="show only timing event fields")
     args = parser.parse_args()
     if args.link:
         return link(*args.link)
     if args.count < 1:
         parser.error("count must be positive")
-    takes = list(groups(fetch(args.count)))[-args.count:][::-1]
+    at = None
+    if args.at:
+        if args.count != 1:
+            parser.error("Use either --at or --count.")
+        value = args.at
+        if re.fullmatch(r"\d{2}:\d{2}:\d{2}", value):
+            value = f"{datetime.now().date()}T{value}"
+        try:
+            at = int(datetime.fromisoformat(value).timestamp()) * 1000
+        except ValueError:
+            parser.error("Expected HH:MM:SS or an ISO date and time.")
+    takes = list(groups(fetch(args.count, at)))
+    if at is None:
+        takes = takes[-args.count:][::-1]
+    else:
+        takes = [t for t in takes if t[0]["event"] == "recording_started" and at <= t[0]["at"] < at + 1000]
+        if len(takes) != 1:
+            raise SystemExit("No unique recording start in that second. Check the time or pending events.")
     if not takes:
         raise SystemExit("No timing events for the linked installation.")
     if args.json:
