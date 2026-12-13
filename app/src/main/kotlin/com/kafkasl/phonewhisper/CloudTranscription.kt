@@ -83,8 +83,8 @@ object CloudTranscription {
         internal val target: TranscriberClient.Target
         internal val stream: OggOpus.Stream?
         @Volatile internal var upload: TranscriberClient.Upload? = null
-        internal var stoppedNs: Long? = null
-        internal var drainMs = -1L
+        @Volatile internal var stoppedNs: Long? = null
+        @Volatile internal var drainMs = -1L
         @Volatile private var canceled = false
 
         init {
@@ -109,11 +109,22 @@ object CloudTranscription {
             stream = OggOpus.Stream.start(bitRate, gate, pages = if (live) ::page else null)
         }
 
+        // End the upload before copying the full PCM for History and possible retries.
+        internal var compressMs = 0L
+        private val encoded by lazy {
+            val start = System.nanoTime()
+            val ogg = stream?.finish()
+            compressMs = (System.nanoTime() - start) / 1_000_000
+            upload?.let { if (ogg == null) it.cancel() else it.finish(ogg, stoppedNs) }
+            ogg
+        }
+        internal fun finishUpload() = encoded
+
         /** Each Ogg page as it's made, on the stream's thread: the first one starts the upload. */
-        private fun page(bytes: ByteArray) {
+        private fun page(bytes: ByteArray, last: Boolean) {
             synchronized(this) {
-                if (canceled) return
-                (upload ?: TranscriberClient.Upload(target).also { upload = it }).write(bytes)
+                if (canceled || (last && upload == null)) return // A single page can use a known content length.
+                (upload ?: TranscriberClient.Upload(target).also { upload = it }).write(bytes, last)
             }
         }
 
@@ -231,10 +242,12 @@ object CloudTranscription {
             // A take's stream already has everything but the last moments. It has nothing when its
             // gate heard no speech at all: the whole recording then goes as WAV, so a word Silero
             // missed still reaches the model.
-            ogg = if (stream != null) stream.finish() else OggOpus.encode(wav, bitRate)
-            compressMs = (System.nanoTime() - t) / 1_000_000
-            if (stream != null && ogg != null) sentSeconds = Math.round(stream.samplesKept / 1600.0) / 10.0
-            take?.upload?.let { up -> ogg?.let { up.finish(it, take.stoppedNs); streamed = up } ?: up.cancel() }
+            ogg = if (stream != null) take.finishUpload() else OggOpus.encode(wav, bitRate)
+            compressMs = if (stream != null) take.compressMs else (System.nanoTime() - t) / 1_000_000
+            if (stream != null && ogg != null) {
+                sentSeconds = Math.round(stream.samplesKept / 1600.0) / 10.0
+                streamed = take.upload
+            }
             Log.i(TAG, "Compressed $pcmBytes bytes to ${ogg?.size ?: 0} in $compressMs ms (${sentSeconds} s of $seconds s sent)")
             if (deviceId != null) {
                 // Usually saved long ago; only the first recording on a phone waits for Google Play here.

@@ -1,6 +1,7 @@
 package com.kafkasl.phonewhisper
 
 import okhttp3.Call
+import okhttp3.Connection
 import okhttp3.EventListener
 import okhttp3.Handshake
 import okhttp3.Response
@@ -25,7 +26,8 @@ class UploadTiming(private val via: String, private val model: String, private v
     private var connectStart = 0L; private var connectMs = -1L
     private var connects = 0; private var connectFailures = 0
     private var tlsStart = 0L; private var tlsMs = -1L; private var beforeTlsMs = -1L
-    private var worker = emptyMap<String, Long>()
+    private var worker = emptyMap<String, Any>()
+    private var firstByteWall = 0L
     @Volatile var stoppedNs: Long? = null
     private var sendStart = 0L; private var sendEnd = 0L
     private var bytes = 0L
@@ -48,16 +50,28 @@ class UploadTiming(private val via: String, private val model: String, private v
     override fun secureConnectEnd(call: Call, handshake: Handshake?) { tlsMs = ms(tlsStart) }
     override fun connectEnd(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?) { connectMs = ms(connectStart) }
     @Synchronized override fun connectFailed(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?, ioe: IOException) { connectFailures++ }
+    override fun connectionAcquired(call: Call, connection: Connection) {
+        // Avoid holding a short audio write behind an earlier unacknowledged packet.
+        if (streamed) try { connection.socket().tcpNoDelay = true } catch (_: IOException) {}
+    }
     override fun requestHeadersStart(call: Call) { sends++; if (sendStart == 0L) sendStart = now() }
     override fun requestBodyEnd(call: Call, byteCount: Long) { sendEnd = now(); bytes = byteCount }
-    override fun responseHeadersStart(call: Call) { if (firstByte == 0L) firstByte = now() }
+    override fun responseHeadersStart(call: Call) { if (firstByte == 0L) { firstByte = now(); firstByteWall = System.currentTimeMillis() } }
     override fun responseHeadersEnd(call: Call, response: Response) {
         if (via != "server") return
         fun value(name: String) = response.header("X-$name")?.toLongOrNull() ?: -1L
-        worker = mapOf("worker_account_ms" to value("Account-Ms"), "worker_body_ms" to value("Body-Ms"),
+        val entered = value("Worker-At")
+        val elapsed = if (format == "head") 0L else value("Worker-Ms")
+        // Subtract the warm-up offset in the report to cancel phone vs Worker clock skew.
+        worker = mapOf("protocol" to response.protocol.toString(),
+            "raw_ogg" to (response.request.body?.contentType()?.subtype == "ogg"),
+            "worker_elapsed_ms" to elapsed, "headers_elapsed_ms" to ms(sendStart, firstByte),
+            "worker_account_ms" to value("Account-Ms"), "worker_body_ms" to value("Body-Ms"),
             "worker_prepare_ms" to value("Prepare-Ms"), "worker_reserve_ms" to value("Reserve-Ms"),
             "client_rtt_ms" to value("Client-Rtt-Ms"), "openrouter_attempts" to value("OpenRouter-Attempts"),
             "openrouter_headers_ms" to value("OpenRouter-Headers-Ms"), "openrouter_roundtrip_ms" to value("OpenRouter-Ms"))
+        if (entered > 0 && elapsed >= 0 && sends == 1 && firstByteWall > 0)
+            worker = worker + ("reply_clock_delta_ms" to firstByteWall - entered - elapsed)
     }
 
     override fun callEnd(call: Call) = report(null)

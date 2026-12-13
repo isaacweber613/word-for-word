@@ -15,6 +15,7 @@ FIELDS = """$app_version live seconds sent_seconds compress_ms model method reas
 via streamed total_ms dns_ms before_tls_ms tls_ms connect_ms connect_attempts connect_failures
 reused_connection before_send_ms send_attempts send_ms wait_ms worker_account_ms
 worker_prepare_ms openrouter_roundtrip_ms error stop_to_text_ms stop_to_result_ms mic_drain_ms
+protocol raw_ogg headers_elapsed_ms worker_elapsed_ms reply_clock_delta_ms
 stop_to_send_ms response_read_ms worker_body_ms worker_reserve_ms client_rtt_ms openrouter_attempts openrouter_headers_ms""".split()
 EVENTS = ["recording_started", "recording_canceled", "warm_timing", "upload_timing",
           "transcribed", "transcription_failed", "text_inserted"]
@@ -142,6 +143,29 @@ def router_details(upload):
         return None
 
 
+def path_times(rows, upload):
+    # The Worker's HEAD timestamp falls between sending the probe and receiving its headers.
+    # Cancel clock skew with that interval. Never assume the two directions take equal time.
+    probes = [r for r in rows if r["event"] == "warm_timing"]
+    if len(probes) != 1 or probes[0]["at"] > upload["at"]:
+        return None
+    probe = probes[0]
+    if any("reply_clock_delta_ms" not in r for r in (probe, upload)):
+        return None
+    wait, elapsed = (int(upload.get(k, -1)) for k in ("wait_ms", "worker_elapsed_ms"))
+    span = int(probe.get("headers_elapsed_ms", -1))
+    if min(wait, elapsed, span) < 0:
+        return None
+    delta = int(upload["reply_clock_delta_ms"]) - int(probe["reply_clock_delta_ms"])
+    lo, hi = max(0, delta), min(wait, delta + span)
+    if lo > hi:
+        return None  # Inconsistent clocks or an unrelated probe.
+    before = wait - elapsed
+    return (f"  Estimated after final send, assuming stable clocks: before Worker entry "
+            f"{max(0, before-hi)}-{max(0, before-lo)} ms, after Worker exit {lo}-{hi} ms. "
+            f"Worker elapsed {elapsed} ms including upload overlap and OpenRouter.")
+
+
 def report(rows):
     by = {r["event"]: r for r in rows}
     start, done, typed = (by.get(k) for k in ("recording_started", "transcribed", "text_inserted"))
@@ -203,6 +227,8 @@ def report(rows):
             lines.append(f"  Error: {r['error']}")
         if warm:
             continue
+        if r.get("protocol"):
+            lines.append(f"  {r['protocol']}, " + ("raw Ogg." if str(r.get("raw_ogg")).lower() == "true" else "JSON."))
         if num("response_read_ms") >= 0:
             lines.append(f"  Reading reply {val('response_read_ms')} ms.")
         lines.append(f"  Before sending {val('before_send_ms')} ms, sending {val('send_ms')} ms "
@@ -231,9 +257,13 @@ def report(rows):
             details = router_details(r)
             if details:
                 lines.append(details)
-            if num("wait_ms") >= 0:
-                unexplained = max(0, num("wait_ms") - sum(num(k) for k in keys))
-                lines.append(f"  At least {unexplained} ms of reply wait unexplained.")
+            paths = path_times(rows, r) if start and len(uploads) == 1 else None
+            if paths:
+                lines.append(paths)
+            elif num("wait_ms") >= 0:
+                # Worker elapsed can include speech. Subtracting it gives a lower bound only.
+                worker = max(num("worker_elapsed_ms"), sum(num(k) for k in keys))
+                lines.append(f"  At least {max(0, num('wait_ms')-worker)} ms of reply wait unexplained.")
     return "\n".join(lines)
 
 

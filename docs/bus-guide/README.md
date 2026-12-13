@@ -52,6 +52,11 @@ Use `-n 3` for the last three reports or `--json` for the underlying timing fiel
 The command makes one read-only PostHog query. Check the timestamp since individual events can arrive minutes apart.
 Use `wfw-time --at 12:00:04` for a specific start time today or pass an ISO date and time with an offset.
 A reinstall changes the anonymous installation ID and requires pairing again.
+From 0.9.43, the Worker timestamps both the existing HEAD and the upload. The report uses the full HEAD
+request-to-headers interval to bound clock skew, then estimates time from final send to Worker entry and
+from Worker exit to reply headers. These ranges include transport and Cloudflare edge delays. They assume
+stable clocks and cannot distinguish packet loss from edge buffering. Worker elapsed includes OpenRouter
+and any overlapping upload time. Do not add those durations again.
 
 For an unusually long OpenRouter round trip, use the signed-in Chrome extension in the Codex Node REPL.
 After setting up the documented Chrome binding, run this from the repository root, substituting the recording start time.

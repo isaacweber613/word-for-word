@@ -71,6 +71,7 @@ class AfterStopSpeedTest {
             // The whole recording in one request with a length, as this server reads it; uploading
             // while recording and trimming pauses are timed by the latency bench (bench/README.md).
             CloudTranscription.uploadWhileRecording = false
+            TranscriberClient.serverTakesOgg = false
             CloudTranscription.trimPauses = false
             CloudTranscription.warm(context)
             val take = CloudTranscription.begin(context)
@@ -84,6 +85,7 @@ class AfterStopSpeedTest {
         @AfterClass @JvmStatic fun stopServer() {
             server.close()
             CloudTranscription.uploadWhileRecording = true
+            TranscriberClient.serverTakesOgg = true
             CloudTranscription.trimPauses = true
             TranscriberClient.serverUrl = BuildConfig.SERVICE_URL + "/v1/transcriptions"
             TranscriberClient.openRouterUrl = "https://openrouter.ai/api/v1/audio/transcriptions"
@@ -99,12 +101,18 @@ class AfterStopSpeedTest {
             var outcome: CloudTranscription.Outcome? = null
             val stoppedAt = System.nanoTime()
             take.stoppedNs = stoppedAt
+            if (CloudTranscription.uploadWhileRecording) take.finishUpload()
             CloudTranscription.send(context, pcm, take) { outcome = it; done.countDown() }
             assertTrue("no answer", done.await(30, TimeUnit.SECONDS))
             assertEquals("Hi Sarah.", outcome?.text)
-            val audio = JSONObject(server.postBody!!).getJSONObject("input_audio")
-            assertEquals("the upload is the compressed recording", "ogg", audio.getString("format"))
-            assertValidOggOpus(Base64.decode(audio.getString("data"), Base64.DEFAULT))
+            val raw = CloudTranscription.uploadWhileRecording && FreeMinutes.available
+            assertEquals(raw, server.raw)
+            val ogg = if (raw) server.postBody!! else {
+                val audio = JSONObject(String(server.postBody!!)).getJSONObject("input_audio")
+                assertEquals("ogg", audio.getString("format"))
+                Base64.decode(audio.getString("data"), Base64.DEFAULT)
+            }
+            assertValidOggOpus(ogg)
             report("Body fully received %.1f ms after the stop".format((server.postReceived - stoppedAt) / 1e6))
             if (CloudTranscription.uploadWhileRecording) {
                 assertTrue("audio must arrive during speech", server.postStarted < stoppedAt)
@@ -216,12 +224,36 @@ class AfterStopSpeedTest {
         assertTrue("stop to upload started took %.1f ms, limit %.0f ms".format(stopToSentMs, LIMIT_MS), stopToSentMs < LIMIT_MS)
     }
 
+    @Test fun shortRecordingArrivesIntactWithItsFinalPage() {
+        CloudTranscription.uploadWhileRecording = true
+        TranscriberClient.serverTakesOgg = true
+        try {
+            val pcm = clip.copyOf(16000) // half a second
+            val take = CloudTranscription.begin(context)
+            take.write(pcm, pcm.size)
+            val ogg = take.finishUpload()!!
+            val done = CountDownLatch(1)
+            CloudTranscription.send(context, pcm, take) { if (it.text == "Hi Sarah.") done.countDown() }
+            assertTrue(done.await(30, TimeUnit.SECONDS))
+            val received = if (server.raw) server.postBody!! else Base64.decode(
+                JSONObject(String(server.postBody!!)).getJSONObject("input_audio").getString("data"), Base64.DEFAULT)
+            assertTrue(ogg.contentEquals(received))
+        } finally {
+            CloudTranscription.uploadWhileRecording = false
+            TranscriberClient.serverTakesOgg = false
+        }
+    }
+
     @Test fun streamingSendsDuringSpeechAndPreservesTheCompleteRecording() {
         CloudTranscription.uploadWhileRecording = true
+        TranscriberClient.serverTakesOgg = true
         try {
             val take = CloudTranscription.begin(context)
             dictate(take, record(take::write))
-        } finally { CloudTranscription.uploadWhileRecording = false }
+        } finally {
+            CloudTranscription.uploadWhileRecording = false
+            TranscriberClient.serverTakesOgg = false
+        }
     }
 
     /**
@@ -233,7 +265,8 @@ class AfterStopSpeedTest {
         val url = "http://127.0.0.1:${socket.localPort}/v1/transcriptions"
         @Volatile var postStarted = 0L
         @Volatile var postReceived = 0L
-        @Volatile var postBody: String? = null
+        @Volatile var postBody: ByteArray? = null
+        @Volatile var raw = false
 
         init {
             thread(isDaemon = true) {
@@ -254,14 +287,15 @@ class AfterStopSpeedTest {
                     .associate { it.substringBefore(':').lowercase() to it.substringAfter(':').trim() }
                 val reply = if (post) {
                     postStarted = arrived
-                    postBody = headers["content-length"]?.let { input.readUtf8(it.toLong()) } ?: buildString {
+                    raw = headers["content-type"] == "audio/ogg"
+                    postBody = headers["content-length"]?.let { input.readByteArray(it.toLong()) } ?: okio.Buffer().apply {
                         while (true) {
                             val n = input.readUtf8LineStrict().toLong(16)
-                            append(input.readUtf8(n))
+                            write(input.readByteArray(n))
                             input.readUtf8LineStrict()
                             if (n == 0L) break
                         }
-                    }
+                    }.readByteArray()
                     postReceived = System.nanoTime()
                     val json = """{"text":"Hi Sarah."}"""
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${json.length}\r\n\r\n$json"

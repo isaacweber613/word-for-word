@@ -14,7 +14,7 @@ object OggWriter {
     /** [packets] are raw Opus packets; [preSkip] is in 48 kHz samples; [inputRate] is informational. */
     fun write(packets: List<ByteArray>, preSkip: Int, inputRate: Int, channels: Int = 1): ByteArray {
         val out = ByteArrayOutputStream()
-        val pages = Pages(inputRate, channels) { out.write(it) }
+        val pages = Pages(inputRate, channels) { bytes, _ -> out.write(bytes) }
         pages.preSkip = preSkip
         packets.forEach { pages.add(it) }
         pages.finish()
@@ -28,7 +28,7 @@ object OggWriter {
      * shorter than a page sends nothing until [finish]. The last page waits for [finish], which
      * marks it as the end of the stream.
      */
-    class Pages(private val inputRate: Int, private val channels: Int = 1, private val out: (ByteArray) -> Unit) {
+    class Pages(private val inputRate: Int, private val channels: Int = 1, private val out: (ByteArray, Boolean) -> Unit) {
         /** In 48 kHz samples; set before the first page goes out. */
         var preSkip = 312
         private var seq = 0
@@ -67,7 +67,7 @@ object OggWriter {
             pending.forEach { granule += samples48k(it) }
             page(bytes, pending, granule, if (last && pending.isEmpty()) seq else seq++, if (last) 0x04 else 0)
             pending.clear(); segs = 0
-            out(bytes.toByteArray())
+            out(bytes.toByteArray(), last)
         }
     }
 

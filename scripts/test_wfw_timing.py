@@ -12,6 +12,17 @@ def event(at, name, **props):
 
 
 class Timings(TestCase):
+    def test_clock_offset_cancels_without_assuming_equal_network_directions(self):
+        probe = event(1, "warm_timing", headers_elapsed_ms=60, reply_clock_delta_ms=-510)
+        post = event(2, "upload_timing", wait_ms=2400, worker_elapsed_ms=550, reply_clock_delta_ms=-480)
+        paths = timing.path_times([probe], post)
+        self.assertIn("before Worker entry 1760-1820 ms, after Worker exit 30-90 ms", paths)
+        post.update(worker_elapsed_ms=9000)
+        self.assertIn("before Worker entry 0-0 ms", timing.path_times([probe], post))
+        self.assertIsNone(timing.path_times([probe, probe], post))
+        post.update(reply_clock_delta_ms=2000)
+        self.assertIsNone(timing.path_times([probe], post))
+
     def test_measured_stop_overrides_rounded_audio_and_nested_times_do_not_add(self):
         rows = [event(0, "recording_started"),
                 event(1700, "upload_timing", worker_account_ms=40, worker_body_ms=970,

@@ -2,8 +2,23 @@ package com.kafkasl.phonewhisper
 
 import org.junit.Assert.*
 import org.junit.Test
+import okhttp3.MediaType.Companion.toMediaType
+import okio.buffer
 
 class TranscriberClientTest {
+
+    @Test fun `stream flushes early pages and closes with the final audio bytes`() {
+        val wire = okio.Buffer()
+        val sink = (wire as okio.Sink).buffer()
+        val body = TranscriberClient.StreamBody("audio/ogg".toMediaType(), "", "", false)
+        body.put(byteArrayOf(1, 2), false)
+        body.put(byteArrayOf(3), true)
+        body.end()
+        body.writeTo(sink)
+        assertArrayEquals(byteArrayOf(1, 2), wire.readByteArray())
+        sink.close()
+        assertArrayEquals(byteArrayOf(3), wire.readByteArray())
+    }
 
     @Test fun `parses success response`() {
         val r = TranscriberClient.parseResponse("""{"text": "Hello world"}""")

@@ -111,7 +111,7 @@ class WhisperAccessibilityService : AccessibilityService() {
     private var cancelParams: WindowManager.LayoutParams? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var feedbackLayoutParams: WindowManager.LayoutParams? = null
-    private var audioRecord: AudioRecord? = null
+    @Volatile private var audioRecord: AudioRecord? = null
     private var micReader: Thread? = null
     private var pcmStream: ByteArrayOutputStream? = null
     /** The same recording, trimmed, compressed and uploaded while it records (cloud takes only, see CloudTranscription.Take). */
@@ -412,9 +412,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         eleven?.cancel()
         eleven = null
         handler.removeCallbacksAndMessages(null)
-        try { audioRecord?.stop() } catch (_: Exception) {}
-        audioRecord?.release()
-        audioRecord = null
+        stopMic()
         pcmStream = null
         dictation?.cancel()
         consentDialog?.dismiss()
@@ -1070,35 +1068,39 @@ class WhisperAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun stopMic(drained: (() -> Unit)? = null) {
+        val rec = audioRecord ?: return
+        val reader = micReader
+        audioRecord = null
+        micReader = null
+        // Stop unblocks read. Release only once the reader is gone, off the UI thread.
+        try { rec.stop() } catch (_: Exception) {}
+        thread {
+            try { reader?.join(); drained?.invoke() } finally { rec.release() }
+        }
+    }
+
     private fun stopAndTranscribe() {
         val stopped = System.nanoTime()
         state = State.TRANSCRIBING
         val cloud = dictation
         dictation = null
-        if (cloud != null) {
-            // Drain the last read before closing the stream. Upload can finish while Android
-            // releases the microphone and the main thread updates the button.
+        if (cloud == null) stopMic() else {
             val out = pcmStream!!
             pcmStream = null
-            val reader = micReader
             cloud.stoppedNs = stopped
-            thread {
-                reader?.join()
+            stopMic {
                 cloud.drainMs = (System.nanoTime() - stopped) / 1_000_000
-                val pcm = out.toByteArray()
-                if (pcm.size >= 32000 / 3) transcribeApi(pcm, cloud)
-                else { cloud.cancel(); handler.post { tooShort(pcm) } }
+                if (out.size() >= 32000 / 3) {
+                    if (CloudTranscription.ready(this)) cloud.finishUpload()
+                    transcribeApi(out.toByteArray(), cloud)
+                } else { cloud.cancel(); handler.post { tooShort(out.toByteArray()) } }
             }
         }
         stopPulse()
         buzz()
         setAppearance(COLOR_BUSY)
         setBusy(true)
-
-        audioRecord?.stop()
-        audioRecord?.release()
-        audioRecord = null
-
         if (cloud != null) return
 
         val el = eleven
@@ -1139,9 +1141,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         eleven?.cancel()
         eleven = null
         liveStopped = false
-        try { audioRecord?.stop() } catch (_: Exception) {}
-        audioRecord?.release()
-        audioRecord = null
+        stopMic()
         pcmStream = null
         dictation?.cancel()
         dictation = null
@@ -1249,9 +1249,7 @@ class WhisperAccessibilityService : AccessibilityService() {
                 eleven = null
                 // A bad key or no credits while still talking: the recording stops.
                 if (state == State.RECORDING) {
-                    try { audioRecord?.stop() } catch (_: Exception) {}
-                    audioRecord?.release()
-                    audioRecord = null
+                    stopMic()
                     pcmStream = null
                     stopPulse()
                     buzz()

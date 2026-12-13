@@ -203,9 +203,9 @@ object TranscriberClient {
     /**
      * Word for Word's server says it takes the recording as raw Ogg (an "audio/ogg" body with the
      * settings in an X-Options header) instead of base64 in JSON, a quarter fewer bytes to upload.
-     * Learned from its answer to [warm]; the live server before this change answers 404 and gets JSON.
+     * The production Worker accepts Ogg even before [warm] answers. Older servers fall back to JSON.
      */
-    @Volatile internal var serverTakesOgg = false
+    @Volatile internal var serverTakesOgg = true
 
     /**
      * A tiny request to the host [transcribe] will use, so its connection is open and ready when
@@ -322,7 +322,7 @@ object TranscriberClient {
             }
         }
 
-        fun write(page: ByteArray) = body.put(page)
+        fun write(page: ByteArray, last: Boolean) = body.put(page, last)
 
         /** Ends the upload; [ogg] is the whole file, for the retry when the model refuses the language. */
         fun finish(ogg: ByteArray, stoppedNs: Long?) {
@@ -411,7 +411,13 @@ object TranscriberClient {
         private val end = ByteArray(0)
         private val abort = ByteArray(0)
 
-        fun put(bytes: ByteArray) = queue.put(bytes)
+        // Let OkHttp close the sink with the final bytes still buffered, so HTTP/2 can send
+        // the end flag with the audio. The queue publishes the marker before the reader sees it.
+        @Volatile private var finalPage: ByteArray? = null
+        fun put(bytes: ByteArray, last: Boolean) {
+            if (last) finalPage = bytes
+            queue.put(bytes)
+        }
         fun end() = queue.put(end)
         fun abort() = queue.put(abort)
 
@@ -426,12 +432,12 @@ object TranscriberClient {
                 val piece = queue.take()
                 if (piece === abort) throw IOException("Recording canceled")
                 if (piece === end) break
-                if (!base64) { sink.write(piece); sink.flush(); continue }
+                if (!base64) { sink.write(piece); if (piece !== finalPage) sink.flush(); continue }
                 val all = carry + piece
                 val n = all.size / 3 * 3
                 if (n > 0) sink.writeUtf8(Base64.encodeToString(all, 0, n, Base64.NO_WRAP))
                 carry = all.copyOfRange(n, all.size)
-                sink.flush()
+                if (piece !== finalPage) sink.flush()
             }
             if (carry.isNotEmpty()) sink.writeUtf8(Base64.encodeToString(carry, Base64.NO_WRAP))
             sink.writeUtf8(suffix)

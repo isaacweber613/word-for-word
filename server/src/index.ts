@@ -642,7 +642,7 @@ export async function handle(request: Request, env: Env, store: Store, now = new
   // The app's warm-up as a recording starts (TranscriberClient.warm): opens the connection, and says the recording may
   // come as raw Ogg (bytes as they are, a quarter fewer than base64 in JSON). Nothing is read or counted.
   if (url.pathname === "/v1/transcriptions" && request.method === "HEAD") {
-    return new Response(null, { status: 204, headers: { "X-Accepts-Audio": "ogg" } });
+    return new Response(null, { status: 204, headers: { "X-Accepts-Audio": "ogg", "X-Worker-At": String(entered) } });
   }
 
   // Optional rate limits, before any database read or call to Google or OpenRouter. The phone check takes
@@ -901,6 +901,7 @@ export async function handle(request: Request, env: Env, store: Store, now = new
   const { status, text, used, openRouterMs } = await answer;
   return new Response(text, { status, headers: {
     "Content-Type": "application/json", ...(used ? { "X-Model": used.id } : {}),
+    "X-Worker-At": String(entered), "X-Worker-Ms": String(Date.now() - entered),
     "X-Account-Ms": String(accountMs),
     "X-Body-Ms": String(bodyReady - entered - accountMs),
     "X-Reserve-Ms": String(reserved - at),

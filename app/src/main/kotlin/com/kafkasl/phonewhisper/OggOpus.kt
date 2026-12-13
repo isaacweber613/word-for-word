@@ -35,7 +35,7 @@ object OggOpus {
         var encoder: Encoder? = null
         val out = ByteArrayOutputStream()
         return try {
-            encoder = Encoder(bitRate) { out.write(it) }
+            encoder = Encoder(bitRate) { bytes, _ -> out.write(bytes) }
             encoder.feed(wav, 44, wav.size - 44)
             if (encoder.finish()) out.toByteArray() else null
         } catch (e: Exception) {
@@ -58,7 +58,7 @@ object OggOpus {
     class Stream private constructor(
         private val bitRate: Int,
         private val gate: SpeechGate?,
-        private val pages: ((ByteArray) -> Unit)?,
+        private val pages: ((ByteArray, Boolean) -> Unit)?,
     ) {
         private val queue = LinkedBlockingQueue<ByteArray>()
         private val end = ByteArray(0)
@@ -103,9 +103,9 @@ object OggOpus {
         private fun encodeStream() {
             var encoder: Encoder? = null
             try {
-                val e = Encoder(bitRate) { bytes ->
+                val e = Encoder(bitRate) { bytes, last ->
                     file.write(bytes)
-                    if (!canceled) pages?.invoke(bytes)
+                    if (!canceled) pages?.invoke(bytes, last)
                 }
                 encoder = e
                 fun feed(pcm: ByteArray) { e.feed(pcm, 0, pcm.size); samplesKept += pcm.size / 2 }
@@ -149,13 +149,13 @@ object OggOpus {
 
         companion object {
             /** Null on phones older than Android 10, which send WAV. */
-            fun start(bitRate: Int = BIT_RATE, gate: SpeechGate? = null, pages: ((ByteArray) -> Unit)? = null): Stream? =
+            fun start(bitRate: Int = BIT_RATE, gate: SpeechGate? = null, pages: ((ByteArray, Boolean) -> Unit)? = null): Stream? =
                 if (Build.VERSION.SDK_INT >= 29) Stream(bitRate, gate, pages) else null
         }
     }
 
     /** Feeds audio to Android's Opus encoder and hands Ogg pages to [out] as they fill (OggWriter.Pages). */
-    private class Encoder(bitRate: Int, out: (ByteArray) -> Unit) {
+    private class Encoder(bitRate: Int, out: (ByteArray, Boolean) -> Unit) {
         private val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
         private val info = MediaCodec.BufferInfo()
         private val pages = OggWriter.Pages(RATE, 1, out)

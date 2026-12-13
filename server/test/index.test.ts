@@ -227,6 +227,7 @@ describe("transcription server", () => {
       {} as Store, now, ok);
     expect(res.status).toBe(204);
     expect(res.headers.get("X-Accepts-Audio")).toBe("ogg");
+    expect(Number(res.headers.get("X-Worker-At"))).toBeGreaterThan(0);
   });
 
   it("takes raw Ogg with the settings in X-Options, streamed in pieces, and sends OpenRouter the same JSON", async () => {
@@ -317,6 +318,7 @@ describe("transcription server", () => {
         return ++calls === 1 ? new Response("busy", { status: 503 }) : Response.json({ text: "hi" });
       });
       expect(res.status).toBe(200);
+      expect(Number(res.headers.get("X-Worker-At"))).toBe(clock - 11 - 23 - 74 - 101);
       expect(res.headers.get("X-Account-Ms")).toBe("11");
       expect(res.headers.get("X-Prepare-Ms")).toBe("23");
       expect(res.headers.get("X-Reserve-Ms")).toBe("23");

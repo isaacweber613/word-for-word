@@ -45,7 +45,10 @@ class OggWriterTest {
 
     @Test fun `a short word starts uploading before stop and retains the last packet`() {
         val parts = mutableListOf<ByteArray>()
-        val writer = OggWriter.Pages(16000) { parts.add(it) }
+        val writer = OggWriter.Pages(16000) { bytes, last ->
+            assertEquals(parts.isNotEmpty(), last)
+            parts.add(bytes)
+        }
         repeat(11) { writer.add(packet(60)) }
         assertEquals(1, parts.size)
         assertEquals(312L + 10 * 960, granule(pages(parts.first()).last().second))
