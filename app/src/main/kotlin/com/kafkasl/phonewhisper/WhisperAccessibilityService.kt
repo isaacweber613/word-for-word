@@ -281,19 +281,31 @@ class WhisperAccessibilityService : AccessibilityService() {
         val p = prefs()
         val root = rootInActiveWindow
         val hiddenHere = root?.packageName?.toString() in p.getStringSet(PREF_CURSOR_HIDDEN_APPS, emptySet())!!
-        val node = if (!p.getBoolean(PREF_SHOW_WITH_CURSOR, true) || hiddenHere) null
-                   else root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        val editable = node?.isEditable == true
-        node?.recycle()
+        val editable = p.getBoolean(PREF_SHOW_WITH_CURSOR, true) && !hiddenHere &&
+            root?.hasFocusedEditor() == true
         root?.recycle()
         editable
     } catch (e: Exception) {
         false
     }
 
+    private fun AccessibilityNodeInfo.hasFocusedEditor(): Boolean {
+        val input = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        return try { input.isEditable } finally { input.recycle() }
+    }
+
     /** The app under the button, so dropping it on the X hides it there. */
-    private fun activeAppPackage(): String? = try {
-        rootInActiveWindow?.let { r -> r.packageName?.toString().also { r.recycle() } }
+    private fun activeAppPackage(requireEditor: Boolean = false): String? = try {
+        rootInActiveWindow?.let { root ->
+            try {
+                val pkg = root.packageName?.toString()
+                // During a Recents swipe the launcher can become active before the old
+                // keyboard disappears. Only switch spots for another actual editor.
+                pkg.takeIf { !requireEditor || it == positionedFor || root.hasFocusedEditor() }
+            } finally {
+                root.recycle()
+            }
+        }
     } catch (e: Exception) {
         null
     }
@@ -332,7 +344,8 @@ class WhisperAccessibilityService : AccessibilityService() {
         val wasShown = overlay.visibility == View.VISIBLE
         // Move to this app's own spot as it shows, or when you switch apps while it's idle.
         if (show && (!wasShown || !busy)) {
-            activeAppPackage()?.takeIf { it != positionedFor }?.let { placeFor(it, params) }
+            activeAppPackage(requireEditor = wasShown)
+                ?.takeIf { it != positionedFor }?.let { placeFor(it, params) }
         }
         if (show == wasShown) return
         overlay.visibility = if (show) View.VISIBLE else View.GONE
