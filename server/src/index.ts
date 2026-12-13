@@ -686,14 +686,15 @@ export async function handle(request: Request, env: Env, store: Store, now = new
   if (url.pathname === "/.well-known/assetlinks.json") return Response.json(ASSET_LINKS);
 
   const code = accessCode(request.headers.get("X-Access-Code"));
-  // Loaded before the device check: a valid access code stands in for a device token.
-  let account = device && ["/v1/usage", "/v1/purchases", "/v1/transcriptions"].includes(url.pathname)
-    ? await store.account(device, month, code, staleBefore(now)) : null;
+  // Verify the token while D1 loads the account. A valid grant can stand in for the token.
+  let account: Account | null = null;
   // Without a device token, given hours (a code's or the phone's own) still work, but only they do.
   let grantOnly = false;
   let refused: Response | null = null;
-  if (device && account) {
-    refused = await unverified(request, env, device);
+  if (device && ["/v1/usage", "/v1/purchases", "/v1/transcriptions"].includes(url.pathname)) {
+    [account, refused] = await Promise.all([
+      store.account(device, month, code, staleBefore(now)), unverified(request, env, device),
+    ]);
     if (refused && !account.grant) return refused;
     grantOnly = !!refused;
     // A lapsed subscription may have renewed since, and a paid one or a top-up may have been refunded.
