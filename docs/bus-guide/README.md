@@ -28,7 +28,7 @@
 
 ### Tech Stack
 
-- **Android app (`app/`):** Kotlin 2.0.21, Android Gradle Plugin 8.11.1, Java 17, Material Components 1.12.0, OkHttp 4.12.0 (HTTP + WebSocket), PostHog Android SDK 3.76.1, Play Billing 9.1.0 (`play` flavor only), Play Integrity 1.6.0 (`play` flavor only), custom pure-Kotlin Ogg Opus muxer (`OggWriter.kt`) over Android `MediaCodec`, and pure-Kotlin Silero VAD v6 (`SileroVad.kt`, 1.2 MB weights downloaded on demand from `models/silero-vad-v6.bin`). Pure programmatic Views with in-place settings pages (no XML layouts, no Jetpack Compose).
+- **Android app (`app/`):** Kotlin 2.2.10, Android Gradle Plugin 8.11.1, Java 17, Material Components 1.12.0, OkHttp 5.4.0 (HTTP + WebSocket), PostHog Android SDK 3.76.1, Play Billing 9.1.0 (`play` flavor only), Play Integrity 1.6.0 (`play` flavor only), custom pure-Kotlin Ogg Opus muxer (`OggWriter.kt`) over Android `MediaCodec`, and pure-Kotlin Silero VAD v6 (`SileroVad.kt`, 1.2 MB weights downloaded on demand from `models/silero-vad-v6.bin`). Pure programmatic Views with in-place settings pages (no XML layouts, no Jetpack Compose).
 - **Backend (`server/`):** TypeScript 5.9 on Cloudflare Workers + Cloudflare D1 (SQLite), tested with Vitest 5.1 + Miniflare 5.
 - **Static site (`site/`, `docs/`):** Plain HTML/CSS/SVG deployed via Wrangler static assets + GitHub Pages workflow for the privacy policy.
 

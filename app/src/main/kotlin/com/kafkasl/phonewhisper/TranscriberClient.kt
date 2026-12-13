@@ -137,7 +137,9 @@ object TranscriberClient {
     internal var serverUrl = BuildConfig.SERVICE_URL + "/v1/transcriptions"
     internal var openRouterUrl = "https://openrouter.ai/api/v1/audio/transcriptions"
 
-    private val client = OkHttpClient.Builder()
+    internal val client = OkHttpClient.Builder()
+        // Race alternate addresses when a TCP connection stalls. Only the winner sends audio.
+        .fastFallback(true)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(70, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
@@ -212,7 +214,9 @@ object TranscriberClient {
      */
     fun warm(viaServer: Boolean) {
         val url = if (viaServer) serverUrl else openRouterUrl
-        client.newCall(Request.Builder().url(url).head().build()).enqueue(object : Callback {
+        val timing = UploadTiming(if (viaServer) "server" else "openrouter", "", "head")
+        val probe = client.newBuilder().eventListener(timing).build()
+        probe.newCall(Request.Builder().url(url).head().build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {}
             override fun onResponse(call: Call, response: Response) {
                 if (viaServer) serverTakesOgg = response.header("X-Accepts-Audio")?.split(",")?.any { it.trim() == "ogg" } == true

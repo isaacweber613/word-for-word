@@ -2,6 +2,8 @@ package com.kafkasl.phonewhisper
 
 import okhttp3.Call
 import okhttp3.EventListener
+import okhttp3.Handshake
+import okhttp3.Response
 import okhttp3.Protocol
 import java.io.IOException
 import java.net.InetAddress
@@ -22,6 +24,8 @@ class UploadTiming(private val via: String, private val model: String, private v
     private var dnsStart = 0L; private var dnsMs = -1L
     private var connectStart = 0L; private var connectMs = -1L
     private var connects = 0; private var connectFailures = 0
+    private var tlsStart = 0L; private var tlsMs = -1L; private var beforeTlsMs = -1L
+    private var accountMs = -1L; private var prepareMs = -1L; private var routerMs = -1L
     private var sendStart = 0L; private var sendEnd = 0L
     private var bytes = 0L
     private var firstByte = 0L
@@ -31,24 +35,41 @@ class UploadTiming(private val via: String, private val model: String, private v
 
     override fun dnsStart(call: Call, domainName: String) { dnsStart = now() }
     override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) { dnsMs = ms(dnsStart) }
-    override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+    // With fast fallback, socket attempts can overlap. Keep elapsed time from the first one.
+    @Synchronized override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
         reused = false; connects++; if (connectStart == 0L) connectStart = now()
     }
+    override fun secureConnectStart(call: Call) {
+        tlsStart = now()
+        beforeTlsMs = ms(connectStart, tlsStart)
+        tlsMs = -1L
+    }
+    override fun secureConnectEnd(call: Call, handshake: Handshake?) { tlsMs = ms(tlsStart) }
     override fun connectEnd(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?) { connectMs = ms(connectStart) }
-    override fun connectFailed(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?, ioe: IOException) { connectFailures++ }
+    @Synchronized override fun connectFailed(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?, ioe: IOException) { connectFailures++ }
     override fun requestHeadersStart(call: Call) { sends++; if (sendStart == 0L) sendStart = now() }
     override fun requestBodyEnd(call: Call, byteCount: Long) { sendEnd = now(); bytes = byteCount }
     override fun responseHeadersStart(call: Call) { if (firstByte == 0L) firstByte = now() }
+    override fun responseHeadersEnd(call: Call, response: Response) {
+        if (via != "server") return
+        accountMs = response.header("X-Account-Ms")?.toLongOrNull() ?: -1L
+        prepareMs = response.header("X-Prepare-Ms")?.toLongOrNull() ?: -1L
+        routerMs = response.header("X-OpenRouter-Ms")?.toLongOrNull() ?: -1L
+    }
 
     override fun callEnd(call: Call) = report(null)
     override fun callFailed(call: Call, ioe: IOException) = report(ioe)
 
-    private fun report(error: IOException?) {
-        Analytics.track("upload_timing", mapOf(
+    @Synchronized private fun report(error: IOException?) {
+        Analytics.track(if (format == "head") "warm_timing" else "upload_timing", mapOf(
             "via" to via, "model" to model, "format" to format, "streamed" to streamed,
             "total_ms" to ms(start),
             "dns_ms" to dnsMs,
             "connect_ms" to connectMs,
+            "before_tls_ms" to beforeTlsMs, "tls_ms" to tlsMs,
+            // Account checks can overlap recording. The router round trip includes network time.
+            "worker_account_ms" to accountMs, "worker_prepare_ms" to prepareMs,
+            "openrouter_roundtrip_ms" to routerMs,
             "reused_connection" to reused,
             "connect_attempts" to connects, "connect_failures" to connectFailures,
             // More than 1 means OkHttp sent the request again, e.g. after a dead connection.

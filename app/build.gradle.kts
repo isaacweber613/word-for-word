@@ -19,8 +19,8 @@ android {
         applicationId = "com.isaacweber.wordforword"
         minSdk = 23
         targetSdk = 36
-        versionCode = 75
-        versionName = "0.9.38"
+        versionCode = 76
+        versionName = "0.9.39"
 
         ndk { abiFilters += "arm64-v8a" }
 
@@ -111,7 +111,7 @@ android {
 }
 
 dependencies {
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.squareup.okhttp3:okhttp:5.4.0")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
@@ -122,6 +122,7 @@ dependencies {
     // Google Play Integrity, so the free-minutes server serves only the Play app (Integrity.kt). Play build only.
     "playImplementation"("com.google.android.play:integrity:1.6.0")
 
+    testImplementation("com.squareup.okhttp3:mockwebserver3:5.4.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 
