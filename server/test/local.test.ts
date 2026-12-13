@@ -582,6 +582,18 @@ describe("a local run of the server", () => {
       .first<{ seconds: number }>().then((r) => r?.seconds ?? 0);
     const named = (d: string) => ({ ...phone(d), "X-Recording-Id": rid });
 
+    it("rolls back duplicate reservations and rejects a longer retry before settlement", async () => {
+      const d = deviceId(70), release = holdOpenRouter(10);
+      const send = (seconds: number) => server.fetch("/v1/transcriptions", { method: "POST", headers: named(d), body: recording(seconds) });
+      const first = send(10);
+      await server.eventually(async () => openrouterCalls().length, (n) => n === 1);
+      const statuses = await burst([() => send(10), () => send(10), () => send(60)], release);
+      expect(statuses).toEqual([200, 200, 400]);
+      expect((await first).status).toBe(200);
+      expect(openrouterCalls()).toHaveLength(3);
+      expect(await usage(d)).toBeCloseTo(10, 6);
+    });
+
     it("holds and counts it once when the whole file follows a dropped streaming upload", async () => {
       const d = deviceId(66);
       let go!: () => void;

@@ -304,7 +304,11 @@ describe("transcription server", () => {
       expect(res.status).toBe(200);
       expect(res.headers.get("X-Account-Ms")).toBe("11");
       expect(res.headers.get("X-Prepare-Ms")).toBe("23");
+      expect(res.headers.get("X-Reserve-Ms")).toBe("23");
+      expect(res.headers.get("X-Body-Ms")).toBe("0");
       expect(res.headers.get("X-OpenRouter-Ms")).toBe("74");
+      expect(res.headers.get("X-OpenRouter-Attempts")).toBe("2");
+      expect(res.headers.get("X-OpenRouter-Headers-Ms")).toBe("74");
     } finally {
       date.mockRestore();
     }
@@ -457,6 +461,11 @@ describe("transcription server", () => {
     const withId = (id: string | null = rid) => ({ "X-Device-Id": device, ...(id ? { "X-Recording-Id": id } : {}) });
     const send = (store: Store, headers = withId(), fetcher = ok) =>
       handle(transcribe(10, {}, headers), env, store, now, fetcher);
+
+    it("reserves a new recording without a preliminary lookup", async () => {
+      const { store } = memoryStore();
+      expect((await send({ ...store, claimed() { throw Error("unexpected lookup"); } })).status).toBe(200);
+    });
 
     it("holds and counts it once, however many tries reach the server", async () => {
       const { s, store } = memoryStore();

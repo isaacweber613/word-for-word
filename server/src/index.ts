@@ -69,7 +69,7 @@
 
 import { decodeIntegrity, PACKAGE, productState, verify, VOIDED_WINDOW_MS, voidedPurchases, type IntegrityPayload,
   type Verified } from "./google";
-import { d1Store, noTable, usagePeriod, type Account, type Bucket, type Grant, type Hold, type ModelChoice, type StaleBefore,
+import { d1Store, noTable, usagePeriod, type Account, type Bucket, type Grant, type Claim, type ModelChoice, type StaleBefore,
   type Store, type Sub } from "./store";
 
 export interface Env {
@@ -498,6 +498,7 @@ async function bodyBytes(request: Request, limit: number): Promise<Uint8Array | 
     }
     parts.push(value);
   }
+  if (parts.length === 1) return parts[0];
   const out = new Uint8Array(size);
   let at = 0;
   for (const p of parts) { out.set(p, at); at += p.byteLength; }
@@ -517,7 +518,7 @@ export async function transcriptionBody(request: Request, limit = MAX_BODY_BYTES
   if (type !== "audio/ogg") return JSON.parse(new TextDecoder().decode(bytes)) as TranscriptionBody;
   const options = JSON.parse(request.headers.get("X-Options") ?? "{}");
   if (!options || typeof options !== "object" || Array.isArray(options)) throw new Error("X-Options isn't an object");
-  return { ...options, input_audio: { data: base64Of(bytes), format: "ogg" } };
+  return { ...options, input_audio: { data: bytes, format: "ogg" } };
 }
 
 /** A recording's body past [bodyLimit]: refused with 413 before it is read whole. */
@@ -764,12 +765,14 @@ export async function handle(request: Request, env: Env, store: Store, now = new
   }
   const bodyReady = Date.now();
   const audio = body.input_audio?.data;
-  if (typeof audio !== "string" || audio.length === 0) return error(400, "No audio in the request.");
+  if ((typeof audio !== "string" && !(audio instanceof Uint8Array)) || !audio.length) return error(400, "No audio in the request.");
   const format = body.input_audio?.format ?? "wav";
   if (typeof format !== "string" || !FORMATS.includes(format)) return error(400, "Unsupported audio format.");
   // The recording's length from the audio itself, before anything is sent; what OpenRouter measures replaces it
   // afterwards. Audio this server can't measure is refused (the app sends an Ogg it refuses again as WAV).
-  const length = audioLength(audio, format);
+  // Read raw Opus packets directly. Only encode for OpenRouter, once the reservation succeeds.
+  const length = typeof audio === "string" ? audioLength(audio, format)
+    : oggOpusSeconds({ length: audio.length, at: i => audio[i] });
   if (length == null) return error(400, "Unsupported audio format.");
   const longest = Number(env.MAX_RECORDING_SECONDS);
   if (env.MAX_RECORDING_SECONDS && Number.isFinite(longest) && length > longest) {
@@ -787,39 +790,43 @@ export async function handle(request: Request, env: Env, store: Store, now = new
   // was: then this call sends the audio and counts nothing.
   const id = crypto.randomUUID(), at = Date.now(), recording = recordingOf(request);
   const options = choices(a, now.getTime(), free, grantOnly);
-  let pick: { bucket: Bucket; paid: boolean } | null = null, hold: Hold | null = null, counted = false;
-  // A retry of the same recording (X-Recording-Id): its time was held, or counted, by the first try, so it goes
-  // through even when nothing is left now. The models are those its bucket gets, as the first try's were.
-  const prior = recording ? await store.claimed(device, recording) : null;
+  // One atomic reservation for a new recording. A collision returns the original hold.
+  let claim: Claim | null = null;
+  for (const p of options) {
+    claim = await store.claim({ id, device, month, bucket: p.bucket, seconds: length, sub: a.sub, grant: a.grant, at, recording },
+      limitOf(p.bucket, a, free));
+    if (claim) break;
+  }
+  // A retry may have used the last second, leaving no bucket to reserve from.
+  if (!claim && recording) claim = await store.claimed(device, recording);
+  if (!claim) return outOfTime(a, now.getTime(), free);
   // A retry must be the same recording: its audio can't be longer than the first try's hold, bar one second for how
   // each side measured it. A try that counted nothing may be longer (the app's WAV fallback sends the untrimmed audio
   // after a model refused the trimmed Ogg). Without this, one paid recording's ID could type a longer one for free.
-  const remembered = prior ? (prior.kind === "settled" ? prior.seconds : prior.hold.seconds) : 0;
-  const uncharged = prior?.kind === "reused" && (prior.charged ?? 0) === 0;
-  if (prior && !uncharged && length > remembered + 1) {
+  const remembered = claim.kind === "settled" ? claim.seconds : claim.hold.seconds;
+  const uncharged = claim.kind === "reused" && claim.charged === 0;
+  if (!uncharged && length > remembered + 1) {
     return error(400, "That recording is longer than the one it was sent as.", "recording_changed");
   }
-  if (prior) {
-    const bucket = prior.kind === "settled" ? options[0]?.bucket ?? "free" : prior.hold.bucket;
-    pick = { bucket, paid: bucket === "free" ? subscribed(a.sub, now.getTime()) : true };
-    if (prior.kind === "settled") counted = true; else hold = prior.hold;
-  } else {
-    for (const p of options) {
-      const h: Hold = { id, device, month, bucket: p.bucket, seconds: length, sub: a.sub, grant: a.grant, at, recording };
-      const c = await store.claim(h, limitOf(p.bucket, a, free));
-      if (c) { pick = p; if (c.kind === "settled") counted = true; else hold = c.hold; break; }
-    }
-  }
-  if (!pick) return outOfTime(a, now.getTime(), free);
-  const models = pick.paid ? a.models.paid : a.models.free;
+  const settling = claim.kind === "settled" ? null : claim.hold;
+  const bucket = settling?.bucket ?? options[0]?.bucket ?? "free";
+  const models = bucket !== "free" || subscribed(a.sub, now.getTime()) ? a.models.paid : a.models.free;
 
   const key = env.OPENROUTER_PAID_KEY && !grantOnly && subscribed(a.sub, now.getTime()) ? env.OPENROUTER_PAID_KEY : env.OPENROUTER_KEY;
-  const send = (b: object, signal: AbortSignal) => fetcher(OPENROUTER_URL, {
-    method: "POST",
-    headers: { "Authorization": "Bearer " + key, "Content-Type": "application/json", "X-Title": "Word for Word" },
-    body: JSON.stringify(b),
-    signal,
-  });
+  const reserved = Date.now();
+  const data = typeof audio === "string" ? audio : base64Of(audio);
+  let attempts = 0, headersAt = -1;
+  const send = async (b: object, signal: AbortSignal) => {
+    attempts++;
+    headersAt = -1;
+    const response = await fetcher(OPENROUTER_URL, {
+      method: "POST",
+      headers: { "Authorization": "Bearer " + key, "Content-Type": "application/json", "X-Title": "Word for Word" },
+      body: JSON.stringify(b), signal,
+    });
+    headersAt = Date.now();
+    return response;
+  };
 
   // The main model, then each backup when the one before is missing, busy or down. Each attempt is
   // capped and all attempts share one deadline under the app's 70 s wait, so a model that hangs
@@ -843,7 +850,7 @@ export async function handle(request: Request, env: Env, store: Store, now = new
       const model = models[i];
       if (deadlineMs - (Date.now() - started) <= 0) break;
       try {
-        let b = forwardedBody(body, audio, format, model.id);
+        let b = forwardedBody(body, data, format, model.id);
         let res = await send(b, AbortSignal.timeout(budgetFor(models.length - i)));
         text = await res.text();
         status = res.status;
@@ -883,7 +890,6 @@ export async function handle(request: Request, env: Env, store: Store, now = new
   // it sooner, so a hold no work settled is given back later (RECORDING_RUNS_MS). Only audio that came back as text
   // counts: the length held becomes what OpenRouter measured, or is given back, after the answer goes back.
   // A recording this server already counted (the same X-Recording-Id sent again) is typed again and counts nothing.
-  const settling = counted ? null : hold;
   if (settling) await later(answer.then(async ({ status, text, used }) => {
     const typed = status >= 200 && status < 300 ? used : null;
     const charged = typed ? planSeconds(text, length, typed, settling.bucket === "free" ? FREE_BASE_PER_HOUR : PAID_BASE_PER_HOUR) : 0;
@@ -895,7 +901,12 @@ export async function handle(request: Request, env: Env, store: Store, now = new
   return new Response(text, { status, headers: {
     "Content-Type": "application/json", ...(used ? { "X-Model": used.id } : {}),
     "X-Account-Ms": String(accountMs),
+    "X-Body-Ms": String(bodyReady - entered - accountMs),
+    "X-Reserve-Ms": String(reserved - at),
+    "X-Client-Rtt-Ms": String(request.cf?.clientTcpRtt ?? -1),
     "X-Prepare-Ms": String(started - bodyReady),
+    "X-OpenRouter-Attempts": String(attempts),
+    "X-OpenRouter-Headers-Ms": String(headersAt < 0 ? -1 : headersAt - started),
     "X-OpenRouter-Ms": String(openRouterMs),
   } });
 }

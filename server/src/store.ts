@@ -348,7 +348,8 @@ export function d1Store(db: D1Database): Store {
           return (held.meta.changes ?? 0) > 0 ? { kind: "held", hold: h } : null;
         } catch (e) {
           if (withRecording && (noColumn(e) || noTable(e))) return holdOnce(false);
-          // Another request for the same recording claimed it at the same moment: its row (and its hold) is the one.
+          // The unique (device, recording) index makes the batch roll back on a retry, including
+          // the counter. Only duplicates need a read. Never retry the write without the ID here.
           if (withRecording && /unique constraint/i.test(String((e as Error | null)?.message ?? e))) {
             const prior = await recordingRow(h.device, h.recording!).catch(() => null);
             if (prior) return claimOf(prior);
@@ -359,23 +360,6 @@ export function d1Store(db: D1Database): Store {
           return (held.meta.changes ?? 0) > 0 ? { kind: "held", hold: h } : null;
         }
       };
-      // The phone's own name for the recording: a retry of it finds the first try's row, held or counted, and never
-      // holds it twice (review 2026-12-07). A retry can't be longer than the hold the first try took, bar one second
-      // (see handle): a row that counted nothing may be, since the WAV fallback sends the untrimmed audio.
-      if (h.recording) {
-        let prior: HoldRow | null;
-        try {
-          prior = await recordingRow(h.device, h.recording);
-        } catch (e) {
-          if (!noColumn(e) && !noTable(e)) throw e;
-          return holdOnce(false);
-        }
-        if (prior) {
-          const uncharged = prior.state === "settled" && (prior.charged ?? 0) === 0;
-          if (!uncharged && h.seconds > prior.held + 1) return null;
-          return claimOf(prior);
-        }
-      }
       return holdOnce(!!h.recording);
     },
     async claimed(device, recording) {
