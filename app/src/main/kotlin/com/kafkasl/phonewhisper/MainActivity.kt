@@ -7,6 +7,8 @@ import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
 import android.util.TypedValue
@@ -21,6 +23,9 @@ import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.radiobutton.MaterialRadioButton
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : AppCompatActivity() {
 
@@ -59,6 +64,22 @@ class MainActivity : AppCompatActivity() {
     private val importLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) importSettings(uri)
+    }
+
+    // Export of History (transcriptions and saved recordings) into one ZIP file (HistoryExport.kt).
+    private val exportHistoryLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) runHistoryExport(uri)
+    }
+    /** The progress box of a running history export, while this screen shows it. */
+    private var historyExportDialog: android.app.AlertDialog? = null
+    private val historyExportTicker = Handler(Looper.getMainLooper())
+
+    /** One history export in progress. It runs on its own thread and outlives a rotated screen. */
+    private class HistoryExportJob(val uri: android.net.Uri, val total: Int) {
+        val done = AtomicInteger()
+        val bytes = AtomicLong()
+        val cancel = AtomicBoolean()
     }
     private lateinit var keyRowSub: TextView
     private lateinit var elevenRowSub: TextView
@@ -292,12 +313,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         // --- Export and import page ---
-        val backupPage = page("Export and import settings")
+        val backupPage = page("Export and import")
         backupPage.addView(settingsRow("Export settings", "Save all settings, including your API key, to a file") {
             exportLauncher.launch("word-for-word-settings.json")
         })
         backupPage.addView(settingsRow("Import settings", "Load settings from a file you exported") {
             importLauncher.launch(arrayOf("*/*"))
+        })
+        backupPage.addView(settingsRow("Export history", "Save every transcription and saved recording as one ZIP file") {
+            startHistoryExport()
         })
 
         // --- Keyboard shortcuts page (for phones with a physical keyboard) ---
@@ -364,7 +388,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(permissionsRow)
         root.addView(settingsRow("Keyboard shortcuts", "") { openPage(shortcutPage) })
         root.addView(settingsRow("Privacy", "") { openPage(privacyPage) })
-        root.addView(settingsRow("Export and import settings", "") { openPage(backupPage) })
+        root.addView(settingsRow("Export and import", "") { openPage(backupPage) })
 
         mainPage = root
         scroll = ScrollView(this).apply {
@@ -393,17 +417,27 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        historyExportFront = this
         // The service can finish turning on a moment after you return from Settings; update when it does.
         WhisperAccessibilityService.onStateChanged = { refresh(); maybeRunSetup() }
         refresh(); maybeRunSetup()
         // Reopening from recent apps doesn't restart the screen, so check here, not only at start.
         checkForUpdate()
         loadFreeMinutes()
+        if (historyExportJob != null) showHistoryExportProgress()
     }
 
     override fun onPause() {
+        if (historyExportFront === this) historyExportFront = null
+        hideHistoryExportProgress()
         WhisperAccessibilityService.onStateChanged = null
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        hideHistoryExportProgress()
+        if (historyExportFront === this) historyExportFront = null
+        super.onDestroy()
     }
     override fun onRequestPermissionsResult(c: Int, p: Array<String>, r: IntArray) {
         super.onRequestPermissionsResult(c, p, r); refresh(); maybeRunSetup()
@@ -692,6 +726,112 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun startHistoryExport() {
+        if (historyExportJob != null) { showHistoryExportProgress(); return }
+        if (HistoryStore.all(this).isEmpty()) {
+            Toast.makeText(this, "There is no history to export", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            exportHistoryLauncher.launch(HistoryExport.fileName())
+        } catch (ex: android.content.ActivityNotFoundException) {
+            Toast.makeText(this, "This phone has no app for choosing where to save files", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** Writes History into the ZIP file at [uri] on a background thread. */
+    private fun runHistoryExport(uri: android.net.Uri) {
+        if (historyExportJob != null) return
+        val app = applicationContext
+        // What History holds right now; entries added while it runs go into the next export.
+        val entries = HistoryStore.all(app)
+        val running = HistoryExportJob(uri, entries.size)
+        historyExportJob = running
+        showHistoryExportProgress()
+        Thread({
+            val outcome: Pair<String, String> = try {
+                val counts = app.contentResolver.openOutputStream(uri)?.use { raw ->
+                    java.io.BufferedOutputStream(raw, 256 * 1024).let { out ->
+                        HistoryExport.write(entries, HistoryExport.opener(HistoryStore.audioDir(app)), out,
+                            cancelled = { running.cancel.get() }, progress = { running.done.set(it) },
+                            copied = { running.bytes.set(it) })
+                            .also { out.flush() }
+                    }
+                } ?: throw java.io.IOException("The chosen place can't be written to")
+                "History exported" to historyExportSummary(counts)
+            } catch (c: HistoryExport.Cancelled) {
+                "Export stopped" to (if (removePartialExport(app, uri)) "No file was saved."
+                    else "The unfinished ZIP file couldn't be removed; delete it where you saved it.")
+            } catch (ex: Throwable) {
+                android.util.Log.w("PhoneWhisper", "History export failed", ex)
+                "Export failed" to ("The ZIP file couldn't be written" + (ex.message?.let { ": $it" } ?: "") + ". " +
+                    (if (removePartialExport(app, uri)) "No file was saved." else "Delete the unfinished file where you saved it.") +
+                    " Your history is unchanged.")
+            }
+            // Not [historyExportTicker]: hiding the progress box clears that one's queue.
+            Handler(Looper.getMainLooper()).post {
+                historyExportJob = null
+                val screen = historyExportFront
+                if (screen != null && !screen.isFinishing) {
+                    screen.hideHistoryExportProgress()
+                    android.app.AlertDialog.Builder(screen).setTitle(outcome.first).setMessage(outcome.second)
+                        .setPositiveButton("OK", null).show()
+                } else {
+                    Toast.makeText(app, outcome.first + ". " + outcome.second, Toast.LENGTH_LONG).show()
+                }
+            }
+        }, "history-export").start()
+    }
+
+    private fun historyExportSummary(c: HistoryExport.Counts): String = buildString {
+        append("${c.entries} ${if (c.entries == 1) "entry" else "entries"} saved in the ZIP file.\n")
+        append("\n${c.withText} with text")
+        if (c.notTyped > 0) append(", ${c.notTyped} not typed")
+        append(".\n${c.audio} ${if (c.audio == 1) "recording" else "recordings"} included.")
+        if (c.noAudio > 0) append("\n${c.noAudio} had no saved recording.")
+        if (c.audioMissing > 0) append("\n${c.audioMissing} ${if (c.audioMissing == 1) "recording was" else "recordings were"} no longer on the phone.")
+        append("\n\nindex.csv and index.json in the file list every entry with its time and text.")
+    }
+
+    /** Deletes the unfinished file at [uri]; true when it is gone. */
+    private fun removePartialExport(app: android.content.Context, uri: android.net.Uri): Boolean = try {
+        android.provider.DocumentsContract.deleteDocument(app.contentResolver, uri)
+    } catch (_: Exception) { false }
+
+    private fun showHistoryExportProgress() {
+        val running = historyExportJob ?: return
+        if (historyExportDialog == null) {
+            historyExportDialog = android.app.AlertDialog.Builder(this)
+                .setTitle("Exporting history")
+                .setMessage("Starting…")
+                .setCancelable(false)
+                .setNegativeButton("Cancel", null)
+                .show().apply {
+                    getButton(android.app.AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+                        running.cancel.set(true)
+                        setMessage("Stopping…")
+                    }
+                }
+        }
+        val tick = object : Runnable {
+            override fun run() {
+                val d = historyExportDialog ?: return
+                val now = historyExportJob ?: return
+                if (!now.cancel.get()) d.setMessage("${now.done.get()} of ${now.total} entries, " +
+                    "${now.bytes.get() / 1_000_000} MB of recordings")
+                historyExportTicker.postDelayed(this, 250)
+            }
+        }
+        historyExportTicker.removeCallbacksAndMessages(null)
+        tick.run()
+    }
+
+    private fun hideHistoryExportProgress() {
+        historyExportTicker.removeCallbacksAndMessages(null)
+        historyExportDialog?.dismiss()
+        historyExportDialog = null
     }
 
     private fun setAccPhase(phase: Int) = prefs().edit().putInt("acc_setup_phase", phase).apply()
@@ -1512,5 +1652,8 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val LP_MATCH = LinearLayout.LayoutParams.MATCH_PARENT
         private const val LP_WRAP = LinearLayout.LayoutParams.WRAP_CONTENT
+        @Volatile private var historyExportJob: HistoryExportJob? = null
+        /** The MainActivity screen in front, which shows the history export's result; null when none is. */
+        private var historyExportFront: MainActivity? = null
     }
 }
