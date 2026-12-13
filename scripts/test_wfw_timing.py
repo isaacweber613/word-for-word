@@ -1,0 +1,55 @@
+"""Run with python -m unittest discover -s scripts -p test_wfw_timing.py."""
+from unittest import TestCase
+from unittest.mock import patch
+import wfw_timing as timing
+
+
+def event(at, name, **props):
+    return dict(at=1600000000000 + at, event=name, **props)
+
+
+class Timings(TestCase):
+    def test_streaming_and_warmup_not_added_to_wait(self):
+        rows = [event(0, "recording_started"),
+                event(500, "warm_timing", total_ms=500, reused_connection=True),
+                event(5200, "upload_timing", total_ms=5100, before_send_ms=50,
+                      send_ms=3950, wait_ms=1100, reused_connection=True,
+                      worker_account_ms=20, worker_prepare_ms=50, openrouter_roundtrip_ms=300),
+                event(5201, "transcribed", seconds=4),
+                event(5210, "text_inserted")]
+        result = timing.report(rows)
+        self.assertIn("stop to text: 1210 ms", result)
+        self.assertIn("0 ms before send, 100 ms sending, 1110 ms until text", result)
+        self.assertIn("At least 730 ms", result)
+        self.assertNotIn("DNS -", result)
+
+    def test_late_start_does_not_attach_to_previous_completed_recording(self):
+        rows = [event(0, "recording_started"), event(10, "transcribed"),
+                event(11, "text_inserted"), event(20, "upload_timing", wait_ms=331)]
+        takes = list(timing.groups(rows))
+        self.assertEqual(len(takes), 2)
+        self.assertIn("Stop to text unavailable", timing.report(takes[-1]))
+        self.assertNotIn("Cloudflare account", timing.report(takes[-1]))
+
+    def test_slow_setup_overlaps_speech(self):
+        rows = [event(0, "recording_started"),
+                event(6000, "upload_timing", total_ms=5000, before_send_ms=3200,
+                      send_ms=5, wait_ms=1795, connect_ms=3000, tls_ms=900),
+                event(6001, "transcribed", seconds=2),
+                event(6005, "text_inserted")]
+        result = timing.report(rows)
+        self.assertIn("2200 ms before send, 5 ms sending, 1800 ms until text", result)
+        self.assertIn("TLS encryption 900 ms", result)
+
+    def test_retry_is_one_recording(self):
+        rows = [event(0, "recording_started"),
+                event(1500, "upload_timing", error="IOException"),
+                event(2200, "upload_timing"), event(2201, "transcribed", seconds=1),
+                event(2202, "text_inserted")]
+        self.assertEqual(len(list(timing.groups(rows))), 1)
+        self.assertNotIn("After stop (estimated)", timing.report(rows))
+
+    @patch("wfw_timing.query", return_value=[["a"], ["b"]])
+    def test_link_refuses_ambiguous_installation(self, query):
+        with self.assertRaisesRegex(SystemExit, "No unique installation"):
+            timing.link("1", "2020-01-01T01:00:00Z", "900")

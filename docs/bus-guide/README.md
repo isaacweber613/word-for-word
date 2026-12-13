@@ -45,6 +45,24 @@
 | **Deploy static site Worker** | `cd site && ../server/node_modules/.bin/wrangler deploy` | Serves `docs/` at `nuchemweber.com/wordforword*`. |
 | **Re-render privacy policy HTML** | `python scripts/render-privacy.py` | Updates `docs/privacy.html` from `PRIVACY.md`. |
 
+### Dictation timing
+
+Run `wfw-time` on the configured Windows PC, or `python -I scripts/wfw_timing.py` with Python 3.11+.
+Use `-n 3` for the last three reports or `--json` for the underlying timing fields.
+The command makes one read-only PostHog query. Check the timestamp since individual events can arrive minutes apart.
+A reinstall changes the anonymous installation ID and requires pairing again.
+
+For a new setup, use a US PostHog personal key limited to the project and `query:read`.
+Supply it through `WFW_POSTHOG_KEY` or save the Windows `ConvertFrom-SecureString` output as
+`~/.config/word-for-word/posthog.dpapi` in ASCII. Keep credentials and installation IDs out of Git.
+Pair once with a known upload using `python -I scripts/wfw_timing.py --link PROJECT_ID ISO_TIMESTAMP TOTAL_MS`.
+Use the time of the upload_timing event with a UTC offset and its total_ms. Pairing requires one matching installation.
+
+The app logs events without a shared recording ID. The report groups them by time and estimates the stop from
+recording start plus audio duration rounded to tenths of a second. Check for missing events before drawing conclusions.
+Warm-up runs in parallel. Account checks may overlap the upload. OpenRouter round trip includes transit and provider time.
+The unexplained portion is a lower bound and cannot identify the network operator responsible.
+
 ## Handover Guide Navigation
 
 Read only the files needed for your current task:

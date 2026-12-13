@@ -1,0 +1,215 @@
+"""Read one installation's dictation timings from PostHog. No audio or transcript access."""
+import argparse
+import json
+import os
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+import re
+import sys
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+HOME = Path.home() / ".config" / "word-for-word"
+CONFIG = HOME / "timing.json"
+FIELDS = """$app_version live seconds sent_seconds compress_ms model method reason http_code
+via streamed total_ms dns_ms before_tls_ms tls_ms connect_ms connect_attempts connect_failures
+reused_connection before_send_ms send_attempts send_ms wait_ms worker_account_ms
+worker_prepare_ms openrouter_roundtrip_ms error""".split()
+EVENTS = ["recording_started", "recording_canceled", "warm_timing", "upload_timing",
+          "transcribed", "transcription_failed", "text_inserted"]
+
+
+def api_key():
+    if os.environ.get("WFW_POSTHOG_KEY"):
+        return os.environ["WFW_POSTHOG_KEY"]
+    # ConvertFrom-SecureString on Windows uses current-user DPAPI and UTF-16LE.
+    import ctypes as c
+
+    class Blob(c.Structure):
+        _fields_ = [("size", c.c_uint32), ("data", c.c_void_p)]
+
+    raw = bytes.fromhex((HOME / "posthog.dpapi").read_text(encoding="utf-8-sig").strip())
+    buf = c.create_string_buffer(raw)
+    encrypted, clear = Blob(len(raw), c.addressof(buf)), Blob()
+    if not c.windll.crypt32.CryptUnprotectData(c.byref(encrypted), None, None, None, None, 1, c.byref(clear)):
+        raise SystemExit("Cannot open the PostHog key with this Windows account.")
+    try:
+        return c.string_at(clear.data, clear.size).decode("utf-16-le")
+    finally:
+        c.memset(clear.data, 0, clear.size)
+        c.windll.kernel32.LocalFree(c.c_void_p(clear.data))
+
+
+def query(project, sql):
+    url = f"https://us.posthog.com/api/projects/{int(project)}/query/"
+    body = json.dumps({"query": {"kind": "HogQLQuery", "query": sql}, "refresh": "force_blocking"})
+    key = api_key()
+    if not re.fullmatch(r"phx_[A-Za-z0-9_-]+", key):
+        raise SystemExit("Expected a PostHog personal read key.")
+    req = Request(url, body.encode(), {"Content-Type": "application/json",
+                                      "Authorization": "Bearer " + key})
+    try:
+        with urlopen(req, timeout=30) as response:
+            return json.load(response)["results"]
+    except HTTPError as exc:
+        raise SystemExit(f"PostHog HTTP {exc.code}. Check project, query:read access and query syntax.") from None
+    except (URLError, TimeoutError, KeyError, ValueError):
+        raise SystemExit("PostHog did not return a timing report. Check the connection and retry.") from None
+
+
+def link(project, when, duration):
+    # Pair only on an unambiguous known upload. Never select the busiest or newest user.
+    stamp = datetime.fromisoformat(when)
+    if stamp.tzinfo is None:
+        raise SystemExit("Specify the UTC offset or Z for the known upload time.")
+    second = stamp.astimezone(timezone.utc).replace(microsecond=0, tzinfo=None)
+    matches = query(project, f"""SELECT DISTINCT distinct_id FROM events
+        WHERE timestamp >= '{second}' AND timestamp < '{second + timedelta(seconds=1)}'
+        AND event = 'upload_timing' AND toString(properties.total_ms) = '{int(duration)}' LIMIT 2""")
+    if len(matches) != 1:
+        raise SystemExit("No unique installation matched. Configuration unchanged.")
+    HOME.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text(json.dumps({"project": int(project), "installation": matches[0][0]}), encoding="utf-8")
+    print("Linked one installation.")
+
+
+def fetch(count):
+    config = json.loads(CONFIG.read_text(encoding="utf-8-sig"))
+    install = config["installation"]
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", install):
+        raise SystemExit("Invalid installation ID.")
+    columns = ", ".join("properties." + k for k in FIELDS)
+    rows = query(config["project"], f"""SELECT toString(timestamp), event, {columns}
+        FROM events WHERE distinct_id = '{install}' AND event IN {tuple(EVENTS)}
+        AND timestamp <= now() ORDER BY timestamp DESC LIMIT {max(40, count * 10)}""")
+    events = []
+    for timestamp, event, *values in reversed(rows):
+        at = datetime.fromisoformat(timestamp)
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        events.append(dict(at=round(at.timestamp()*1000), event=event,
+                           **{k: v for k, v in zip(FIELDS, values) if v is not None}))
+    return events
+
+
+def groups(events):
+    # Events have no recording ID. Split at starts and terminal events. If PostHog is
+    # still ingesting a row, show a partial report instead of borrowing a previous start.
+    current = []
+    for row in events:
+        event = row["event"]
+        if current and (event == "recording_started" or
+                        (current[-1]["event"] == "transcribed" and event == "upload_timing")):
+            yield current
+            current = []
+        current.append(row)
+        if event in ("text_inserted", "recording_canceled", "transcription_failed"):
+            yield current
+            current = []
+    if current:
+        yield current
+
+
+def local(ms):
+    return datetime.fromtimestamp(ms / 1000).astimezone().isoformat(timespec="milliseconds")
+
+
+def report(rows):
+    by = {r["event"]: r for r in rows}
+    start, done, typed = (by.get(k) for k in ("recording_started", "transcribed", "text_inserted"))
+    uploads = [r for r in rows if r["event"] == "upload_timing"]
+    version = rows[-1].get("$app_version", "?")
+    lines = [f"{local(rows[0]['at'])}  Word for Word {version}"]
+    stop = None
+    if "recording_canceled" in by:
+        lines.append("Recording canceled.")
+    elif "transcription_failed" in by:
+        failure = by["transcription_failed"]
+        lines.append(f"Failed: {failure.get('reason')} (HTTP {failure.get('http_code')}).")
+    elif start and str(start.get("live")).lower() == "true":
+        lines.append("Live dictation. Pieces may be inserted during speech.")
+    elif start and done and typed and "seconds" in done:
+        # Android reports audio duration rounded to 0.1 s. Stop itself isn't logged.
+        stop = start["at"] + round(float(done["seconds"]) * 1000)
+        wait = typed["at"] - stop
+        if wait >= 0:
+            lines.append(f"Estimated stop to text: {wait} ms. Recorded {done['seconds']} s. "
+                         f"Text event {local(typed['at'])} ({typed.get('method', '?')}).")
+        else:
+            stop = None
+    if stop is None and rows[-1]["event"] not in ("recording_canceled", "transcription_failed"):
+        lines.append("Stop to text unavailable. Events may still be arriving.")
+        if typed:
+            lines.append(f"Text event {local(typed['at'])}.")
+    if done:
+        lines.append(f"Model {done.get('model', '?')}. Compression {done.get('compress_ms', '?')} ms. "
+                     f"Audio sent {done.get('sent_seconds', '?')} s.")
+    if not uploads and (typed or done):
+        lines.append("Upload timing unavailable.")
+    for r in rows:
+        if r["event"] not in ("warm_timing", "upload_timing"):
+            continue
+        warm = r["event"] == "warm_timing"
+        label = "Warm-up (parallel)" if warm else "Upload"
+
+        def num(k):
+            return int(r.get(k, -1))
+
+        def val(k):
+            return str(num(k)) if num(k) >= 0 else "-"
+
+        reused = str(r.get("reused_connection")).lower() == "true"
+        connection = "reused" if reused else "new"
+        lines.append(f"{label}: {val('total_ms')} ms, {connection} connection, "
+                     f"connection attempts {val('connect_attempts')}, failures {val('connect_failures')}, "
+                     f"sends {val('send_attempts')}.")
+        if not reused:
+            lines.append(f"  DNS {val('dns_ms')} ms. Connect {val('connect_ms')} ms "
+                         f"(before TLS {val('before_tls_ms')} ms, TLS encryption {val('tls_ms')} ms).")
+        if r.get("error"):
+            lines.append(f"  Error: {r['error']}")
+        if warm:
+            continue
+        lines.append(f"  Before sending {val('before_send_ms')} ms, sending {val('send_ms')} ms "
+                     f"(can overlap speech), waiting for reply {val('wait_ms')} ms.")
+        if stop and len(uploads) == 1 and min(num(k) for k in ("total_ms", "before_send_ms", "send_ms")) >= 0:
+            send = r["at"] - num("total_ms") + num("before_send_ms")
+            sent = send + num("send_ms")
+            if stop <= sent <= typed["at"]:
+                lines.append(f"  After stop (estimated): {max(0, send-stop)} ms before send, "
+                             f"{sent-max(send, stop)} ms sending, {typed['at']-sent} ms until text.")
+        keys = ("worker_account_ms", "worker_prepare_ms", "openrouter_roundtrip_ms")
+        if min(num(k) for k in keys) >= 0:
+            lines.append(f"  Cloudflare account {val(keys[0])} ms (may overlap upload), "
+                         f"preparation {val(keys[1])} ms. OpenRouter round trip {val(keys[2])} ms.")
+            if num("wait_ms") >= 0:
+                unexplained = max(0, num("wait_ms") - sum(num(k) for k in keys))
+                lines.append(f"  At least {unexplained} ms of reply wait unexplained.")
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--link", nargs=3, metavar=("PROJECT", "UPLOAD_TIME", "TOTAL_MS"))
+    parser.add_argument("-n", "--count", type=int, default=1, help="number of recent dictations")
+    parser.add_argument("--json", action="store_true", help="show only timing event fields")
+    args = parser.parse_args()
+    if args.link:
+        return link(*args.link)
+    if args.count < 1:
+        parser.error("count must be positive")
+    takes = list(groups(fetch(args.count)))[-args.count:][::-1]
+    if not takes:
+        raise SystemExit("No timing events for the linked installation.")
+    if args.json:
+        print(json.dumps(takes, indent=2))
+    else:
+        print("\n\n".join(map(report, takes)))
+        print("Latest available in PostHog. Events can arrive out of order or several minutes late.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except FileNotFoundError:
+        sys.exit("Missing local configuration. Set up PostHog read access and link one installation.")
