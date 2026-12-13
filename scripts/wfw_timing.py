@@ -162,8 +162,7 @@ def path_times(rows, upload):
         return None  # Inconsistent clocks or an unrelated probe.
     before = wait - elapsed
     return (f"  Estimated after final send, assuming stable clocks: before Worker entry "
-            f"{max(0, before-hi)}-{max(0, before-lo)} ms, after Worker exit {lo}-{hi} ms. "
-            f"Worker elapsed {elapsed} ms including upload overlap and OpenRouter.")
+            f"{max(0, before-hi)}-{max(0, before-lo)} ms, after Worker exit {lo}-{hi} ms.")
 
 
 def report(rows):
@@ -188,6 +187,14 @@ def report(rows):
         if wait >= 0:
             lines.append(f"{'Measured' if measured >= 0 else 'Estimated'} stop to text: {wait} ms. Recorded {done['seconds']} s. "
                          f"Text event {local(typed['at'])} ({typed.get('method', '?')}).")
+            # Only subtract a known, single request. The balance is not all app or Worker work.
+            if len(uploads) == 1:
+                u = uploads[0]
+                reply = int(u.get("wait_ms", -1))
+                external = reply if u.get("via") == "openrouter" else int(u.get("openrouter_roundtrip_ms", -1))
+                if 0 <= external <= reply <= wait and int(u.get("send_attempts", 1)) == 1:
+                    lines.append(f"Stop to text excluding OpenRouter time: {wait-external} ms "
+                                 "(includes phone network and any unexplained delay).")
             result = int(done.get("stop_to_result_ms", -1))
             if 0 <= result <= measured:
                 lines.append(f"Last microphone read and handoff {done.get('mic_drain_ms', '?')} ms. "
@@ -243,9 +250,13 @@ def report(rows):
                 lines.append(f"  After stop (estimated): {max(0, send-stop)} ms before send, "
                              f"{sent-max(send, stop)} ms sending, {typed['at']-sent} ms until text.")
         keys = ("worker_account_ms", "worker_prepare_ms", "openrouter_roundtrip_ms")
+        if r.get("via") == "openrouter" and num("wait_ms") >= 0:
+            lines.append(f"  OpenRouter time (direct, after upload): {val('wait_ms')} ms.")
+        elif num(keys[2]) >= 0:
+            lines.append(f"  OpenRouter time (external): {val(keys[2])} ms.")
         if min(num(k) for k in keys) >= 0:
             lines.append(f"  Cloudflare account {val(keys[0])} ms (may overlap upload), "
-                         f"preparation {val(keys[1])} ms. OpenRouter round trip {val(keys[2])} ms.")
+                         f"preparation {val(keys[1])} ms.")
             if num("worker_reserve_ms") >= 0:
                 lines.append(f"  Worker reading upload {val('worker_body_ms')} ms (may include speech). "
                              f"Reservation within preparation {val('worker_reserve_ms')} ms. "

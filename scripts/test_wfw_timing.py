@@ -12,6 +12,21 @@ def event(at, name, **props):
 
 
 class Timings(TestCase):
+    def test_external_time_is_separate_and_missing_or_ambiguous_data_is_not_subtracted(self):
+        upload = event(4778, "upload_timing", via="server", wait_ms=824, worker_account_ms=87,
+                       worker_prepare_ms=32, openrouter_roundtrip_ms=351)
+        rows = [event(0, "recording_started"), upload, event(4780, "transcribed", seconds=3.8),
+                event(4781, "text_inserted")]
+        report = timing.report(rows)
+        self.assertIn("OpenRouter time (external): 351 ms", report)
+        self.assertIn("excluding OpenRouter time: 630 ms", report)
+        self.assertIn("At least 354 ms", report)
+        self.assertNotIn("excluding OpenRouter", timing.report([upload, *rows]))
+        del upload["openrouter_roundtrip_ms"]
+        self.assertNotIn("excluding OpenRouter", timing.report(rows))
+        upload["via"] = "openrouter"
+        self.assertIn("excluding OpenRouter time: 157 ms", timing.report(rows))
+
     def test_clock_offset_cancels_without_assuming_equal_network_directions(self):
         probe = event(1, "warm_timing", headers_elapsed_ms=60, reply_clock_delta_ms=-510)
         post = event(2, "upload_timing", wait_ms=2400, worker_elapsed_ms=550, reply_clock_delta_ms=-480)
