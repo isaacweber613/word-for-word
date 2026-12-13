@@ -630,6 +630,7 @@ export function tryAnother(status: number, text: string): boolean {
 export async function handle(request: Request, env: Env, store: Store, now = new Date(),
                              fetcher: typeof fetch = fetch,
                              defer?: (work: Promise<unknown>) => void): Promise<Response> {
+  const entered = Date.now();
   const url = new URL(request.url);
   const device = deviceOf(request);
   const free = Number(env.FREE_SECONDS_PER_MONTH);
@@ -753,12 +754,15 @@ export async function handle(request: Request, env: Env, store: Store, now = new
   if (Number.isFinite(said) && said > cap) {
     return error(413, "That recording is too long to send in one piece. Try a shorter one.", "too_long");
   }
+  // Reading the body can span the recording. Exclude it from both Worker timings.
+  const accountMs = Date.now() - entered;
   try {
     body = await transcriptionBody(request, cap);
   } catch (e) {
     if (e instanceof BodyTooLarge) return error(413, "That recording is too long to send in one piece. Try a shorter one.", "too_long");
     return error(400, "The request isn't valid JSON.");
   }
+  const bodyReady = Date.now();
   const audio = body.input_audio?.data;
   if (typeof audio !== "string" || audio.length === 0) return error(400, "No audio in the request.");
   const format = body.input_audio?.format ?? "wav";
@@ -824,9 +828,9 @@ export async function handle(request: Request, env: Env, store: Store, now = new
   const positive = (v: string | undefined) => { const n = Number(v); return v && Number.isFinite(n) && n > 0 ? n : null; };
   const deadlineMs = Math.min(positive(env.OPENROUTER_DEADLINE_MS) ?? 55_000, 120_000);
   const attemptCapMs = Math.min(positive(env.OPENROUTER_ATTEMPT_MS) ?? Math.max(10_000, 2_000 + length * 100), 120_000);
+  const started = Date.now();
   const answer = (async () => {
     let status = 502, text = JSON.stringify({ error: { message: "No model answered." } }), used: ModelChoice | null = null;
-    const started = Date.now();
     // One attempt's budget: its cap, at most an even slice of what is left, and never less than
     // 15 s while time remains, so a slow first model cannot starve the backups. With one model
     // there is no backup to save time for, so it gets the whole deadline.
@@ -868,7 +872,8 @@ export async function handle(request: Request, env: Env, store: Store, now = new
         used = null;
       }
     }
-    return { status, text, used };
+    // Include every OpenRouter attempt and response body, excluding background settlement.
+    return { status, text, used, openRouterMs: Date.now() - started };
   })();
   // OpenRouter and then the hold's count, handed to Cloudflare as one piece of work right after the hold (ctx.waitUntil),
   // so it ends even when the phone hangs up first (review, 2026-11-25: the app hangs up after 70 s without an answer or
@@ -886,8 +891,13 @@ export async function handle(request: Request, env: Env, store: Store, now = new
     // zero here, another recording's hold still out in them came back as hours nobody bought (Codex review of 52c15aa).
     await store.settle(settling, charged);
   }));
-  const { status, text, used } = await answer;
-  return new Response(text, { status, headers: { "Content-Type": "application/json", ...(used ? { "X-Model": used.id } : {}) } });
+  const { status, text, used, openRouterMs } = await answer;
+  return new Response(text, { status, headers: {
+    "Content-Type": "application/json", ...(used ? { "X-Model": used.id } : {}),
+    "X-Account-Ms": String(accountMs),
+    "X-Prepare-Ms": String(started - bodyReady),
+    "X-OpenRouter-Ms": String(openRouterMs),
+  } });
 }
 
 /**

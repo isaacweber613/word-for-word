@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   accessCode, audioLength, audioSeconds, choose, deviceToken, handle, integrityProblem, monthOf, planSeconds, SUB_SECONDS, TOPUP_SECONDS,
   yiddishCharge, yiddishCheck, type Env,
@@ -284,6 +284,30 @@ describe("transcription server", () => {
     expect(sentKey).toBe("Bearer test-key");
     expect(sentModel).toBe("nvidia/nemotron-3.5-transcribe");
     expect(s.free).toBeCloseTo(12, 5);
+  });
+
+  it("separates account checks, preparation and all OpenRouter attempts from settlement", async () => {
+    const models = { free: [{ id: "a", per_hour: 0.1 }, { id: "b", per_hour: 0.1 }], paid: [] };
+    const { store } = memoryStore({ models });
+    let clock = Date.now(), calls = 0;
+    const date = vi.spyOn(Date, "now").mockImplementation(() => clock);
+    try {
+      const res = await handle(transcribe(5), env, {
+        ...store,
+        account(...args) { clock += 11; return store.account(...args); },
+        claim(...args) { clock += 23; return store.claim(...args); },
+        settle(...args) { clock += 101; return store.settle(...args); },
+      }, now, async () => {
+        clock += 37;
+        return ++calls === 1 ? new Response("busy", { status: 503 }) : Response.json({ text: "hi" });
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("X-Account-Ms")).toBe("11");
+      expect(res.headers.get("X-Prepare-Ms")).toBe("23");
+      expect(res.headers.get("X-OpenRouter-Ms")).toBe("74");
+    } finally {
+      date.mockRestore();
+    }
   });
 
   it("tries the backups in order when a model is down, and not after other errors", async () => {
