@@ -6,6 +6,8 @@ import android.content.Intent
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.format.DateUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -20,11 +22,13 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.google.android.material.materialswitch.MaterialSwitch
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Saved transcriptions. Tap one to copy it; long-press to delete it. An entry that kept its
  * recording (one that couldn't be typed, or every one with "Always save audio") can be played,
- * saved or shared.
+ * saved or shared. "Export history" saves everything into one ZIP file ([HistoryExport]).
  */
 class HistoryActivity : AppCompatActivity() {
 
@@ -39,6 +43,26 @@ class HistoryActivity : AppCompatActivity() {
         val src = saving ?: return@registerForActivityResult
         saving = null
         if (uri != null) copyTo(src, uri)
+    }
+
+    private val exportTo = registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) runExport(uri)
+    }
+    /** The progress box of a running export, while this screen shows it. */
+    private var exportDialog: android.app.AlertDialog? = null
+    private val ticker = Handler(Looper.getMainLooper())
+
+    /** One export in progress. It runs on its own thread and outlives a rotated History screen. */
+    private class ExportJob(val uri: Uri, val total: Int) {
+        val done = AtomicInteger()
+        val bytes = java.util.concurrent.atomic.AtomicLong()
+        val cancel = AtomicBoolean()
+    }
+
+    companion object {
+        @Volatile private var job: ExportJob? = null
+        /** The History screen in front, which shows the export's result; null when none is. */
+        private var front: HistoryActivity? = null
     }
 
     private val dp get() = resources.displayMetrics.density
@@ -96,6 +120,25 @@ class HistoryActivity : AppCompatActivity() {
             prefs().edit().putBoolean(HistoryStore.ALWAYS_SAVE_AUDIO, sw.isChecked).apply()
         }
 
+        // Export everything into one ZIP file the person saves where they choose.
+        root.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(12), dp(24), dp(12))
+            background = selectable()
+            isFocusable = true
+            addView(TextView(this@HistoryActivity).apply {
+                text = "Export history"
+                textSize = 16f
+                setTextColor(attrColor(com.google.android.material.R.attr.colorPrimary))
+            })
+            addView(TextView(this@HistoryActivity).apply {
+                text = "Save every transcription and its recording as one ZIP file"
+                textSize = 14f
+                setTextColor(attrColor(android.R.attr.textColorSecondary))
+            })
+            setOnClickListener { startExport() }
+        })
+
         // Clear all
         root.addView(TextView(this).apply {
             text = "Clear all history"
@@ -140,9 +183,131 @@ class HistoryActivity : AppCompatActivity() {
         })
     }
 
-    override fun onResume() { super.onResume(); render() }
+    override fun onResume() {
+        super.onResume()
+        front = this
+        render()
+        if (job != null) showExportProgress()
+    }
 
-    override fun onPause() { super.onPause(); if (playing != null) { stopPlaying(); render() } }
+    override fun onPause() {
+        super.onPause()
+        if (front === this) front = null
+        hideExportProgress()
+        if (playing != null) { stopPlaying(); render() }
+    }
+
+    private fun startExport() {
+        if (job != null) { showExportProgress(); return }
+        if (HistoryStore.all(this).isEmpty()) {
+            Toast.makeText(this, "There is no history to export", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            exportTo.launch(HistoryExport.fileName())
+        } catch (ex: android.content.ActivityNotFoundException) {
+            Toast.makeText(this, "This phone has no app for choosing where to save files", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** Writes History into the ZIP file at [uri] on a background thread. */
+    private fun runExport(uri: Uri) {
+        if (job != null) return
+        val app = applicationContext
+        // What History holds right now; entries added while it runs go into the next export.
+        val entries = HistoryStore.all(app)
+        val running = ExportJob(uri, entries.size)
+        job = running
+        showExportProgress()
+        Thread({
+            val outcome: Pair<String, String> = try {
+                val counts = app.contentResolver.openOutputStream(uri)?.use { raw ->
+                    java.io.BufferedOutputStream(raw, 256 * 1024).let { out ->
+                        HistoryExport.write(entries, HistoryExport.opener(HistoryStore.audioDir(app)), out,
+                            cancelled = { running.cancel.get() }, progress = { running.done.set(it) },
+                            copied = { running.bytes.set(it) })
+                            .also { out.flush() }
+                    }
+                } ?: throw java.io.IOException("The chosen place can't be written to")
+                "History exported" to exportSummary(counts)
+            } catch (c: HistoryExport.Cancelled) {
+                "Export stopped" to (if (removePartial(app, uri)) "No file was saved."
+                    else "The unfinished ZIP file couldn't be removed; delete it where you saved it.")
+            } catch (ex: Throwable) {
+                android.util.Log.w("PhoneWhisper", "History export failed", ex)
+                "Export failed" to ("The ZIP file couldn't be written" + (ex.message?.let { ": $it" } ?: "") + ". " +
+                    (if (removePartial(app, uri)) "No file was saved." else "Delete the unfinished file where you saved it.") +
+                    " Your history is unchanged.")
+            }
+            // Not [ticker]: hiding the progress box clears that one's queue.
+            Handler(Looper.getMainLooper()).post {
+                job = null
+                val screen = front
+                if (screen != null && !screen.isFinishing) {
+                    screen.hideExportProgress()
+                    android.app.AlertDialog.Builder(screen).setTitle(outcome.first).setMessage(outcome.second)
+                        .setPositiveButton("OK", null).show()
+                } else {
+                    Toast.makeText(app, outcome.first + ". " + outcome.second, Toast.LENGTH_LONG).show()
+                }
+            }
+        }, "history-export").start()
+    }
+
+    private fun exportSummary(c: HistoryExport.Counts): String = buildString {
+        append("${c.entries} ${if (c.entries == 1) "entry" else "entries"} saved in the ZIP file.\n")
+        append("\n${c.withText} with text")
+        if (c.notTyped > 0) append(", ${c.notTyped} not typed")
+        append(".\n${c.audio} ${if (c.audio == 1) "recording" else "recordings"} included.")
+        if (c.noAudio > 0) append("\n${c.noAudio} had no saved recording.")
+        if (c.audioMissing > 0) append("\n${c.audioMissing} ${if (c.audioMissing == 1) "recording was" else "recordings were"} no longer on the phone.")
+        append("\n\nindex.csv and index.json in the file list every entry with its time and text.")
+    }
+
+    /** Deletes the unfinished file at [uri]; true when it is gone. */
+    private fun removePartial(app: android.content.Context, uri: Uri): Boolean = try {
+        android.provider.DocumentsContract.deleteDocument(app.contentResolver, uri)
+    } catch (_: Exception) { false }
+
+    private fun showExportProgress() {
+        val running = job ?: return
+        if (exportDialog == null) {
+            exportDialog = android.app.AlertDialog.Builder(this)
+                .setTitle("Exporting history")
+                .setMessage("Starting…")
+                .setCancelable(false)
+                .setNegativeButton("Cancel", null)
+                .show().apply {
+                    getButton(android.app.AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+                        running.cancel.set(true)
+                        setMessage("Stopping…")
+                    }
+                }
+        }
+        val tick = object : Runnable {
+            override fun run() {
+                val d = exportDialog ?: return
+                val now = job ?: return
+                if (!now.cancel.get()) d.setMessage("${now.done.get()} of ${now.total} entries, " +
+                    "${now.bytes.get() / 1_000_000} MB of recordings")
+                ticker.postDelayed(this, 250)
+            }
+        }
+        ticker.removeCallbacksAndMessages(null)
+        tick.run()
+    }
+
+    private fun hideExportProgress() {
+        ticker.removeCallbacksAndMessages(null)
+        exportDialog?.dismiss()
+        exportDialog = null
+    }
+
+    override fun onDestroy() {
+        hideExportProgress()
+        if (front === this) front = null
+        super.onDestroy()
+    }
 
     /** A settings row with a switch showing [pref]; [onTap] decides what a tap does. */
     private fun switchRow(root: LinearLayout, title: String, subtitle: String, pref: String,
