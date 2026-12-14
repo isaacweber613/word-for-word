@@ -6,6 +6,7 @@ import android.content.Intent
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
+import android.text.TextUtils
 import android.text.format.DateUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -33,6 +34,8 @@ class HistoryActivity : AppCompatActivity() {
     private var player: MediaPlayer? = null
     /** The time of the entry whose recording is playing. */
     private var playing: Long? = null
+    /** The times of the entries opened to their full text. */
+    private val expanded = mutableSetOf<Long>()
     /** The recording waiting for the person to pick where to save it. */
     private var saving: File? = null
     private val saveAs = registerForActivityResult(ActivityResultContracts.CreateDocument("audio/*")) { uri ->
@@ -258,16 +261,48 @@ class HistoryActivity : AppCompatActivity() {
                     textSize = 12f
                     setTextColor(attrColor(android.R.attr.textColorSecondary))
                 })
-                addView(TextView(this@HistoryActivity).apply {
+                val body = TextView(this@HistoryActivity).apply {
                     if (e.text.isNotEmpty()) {
                         text = e.text
+                        maxLines = if (e.time in expanded) Int.MAX_VALUE else COLLAPSED_LINES
+                        ellipsize = if (e.time in expanded) null else TextUtils.TruncateAt.END
                     } else {
                         text = "Not typed: ${e.error ?: "the transcription failed"}"
                         setTextColor(attrColor(android.R.attr.textColorSecondary))
                     }
                     textSize = 16f
                     setTextIsSelectable(false)
-                })
+                }
+                addView(body)
+                // Only a text too long for the four lines gets a way to open it.
+                val more = TextView(this@HistoryActivity).apply {
+                    text = if (e.time in expanded) "Show less" else "Show more"
+                    textSize = 14f
+                    setTextColor(attrColor(com.google.android.material.R.attr.colorPrimary))
+                    setPadding(0, dp(6), 0, dp(2))
+                    visibility = if (e.time in expanded) View.VISIBLE else View.GONE
+                    isFocusable = true
+                    setOnClickListener {
+                        if (e.time in expanded) {
+                            expanded.remove(e.time)
+                            body.maxLines = COLLAPSED_LINES
+                            body.ellipsize = TextUtils.TruncateAt.END
+                            text = "Show more"
+                        } else {
+                            expanded.add(e.time)
+                            body.maxLines = Int.MAX_VALUE
+                            body.ellipsize = null
+                            text = "Show less"
+                        }
+                    }
+                }
+                addView(more)
+                if (e.text.isNotEmpty()) body.post {
+                    val laidOut = body.layout ?: return@post
+                    val cut = laidOut.lineCount > 0 &&
+                        laidOut.getEllipsisCount(laidOut.lineCount - 1) > 0
+                    if (e.time !in expanded) more.visibility = if (cut) View.VISIBLE else View.GONE
+                }
                 HistoryStore.audioFile(this@HistoryActivity, e)?.let { addView(audioActions(e, it)) }
                 setOnClickListener {
                     if (e.text.isEmpty()) return@setOnClickListener
@@ -280,6 +315,7 @@ class HistoryActivity : AppCompatActivity() {
                         .setMessage(if (e.text.isEmpty()) "Delete this recording?" else "Delete this transcription?")
                         .setPositiveButton("Delete") { _, _ ->
                             if (playing == e.time) stopPlaying()
+                            expanded.remove(e.time)
                             HistoryStore.delete(this@HistoryActivity, e)
                             render()
                         }
@@ -289,5 +325,10 @@ class HistoryActivity : AppCompatActivity() {
                 }
             })
         }
+    }
+
+    private companion object {
+        /** How many lines a History entry shows before it is opened (Isaac, 2026-12-13). */
+        const val COLLAPSED_LINES = 4
     }
 }
