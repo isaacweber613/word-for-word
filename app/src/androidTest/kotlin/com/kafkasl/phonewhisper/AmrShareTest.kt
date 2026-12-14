@@ -15,7 +15,9 @@ class AmrShareTest {
     @Test fun shareTargets() {
         for (action in listOf(Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE)) {
             for (mime in listOf("audio/amr", "audio/amr-wb", "application/octet-stream",
-                "application/amr", "application/x-amr")) {
+                "application/amr", "application/x-amr", "audio/mpeg", "audio/flac",
+                "audio/ogg", "video/mp4", "video/webm", "video/x-matroska",
+                "application/ogg", "application/mp4", "application/x-matroska", "application/x-flac")) {
                 val intent = Intent(action).setType(mime).setPackage(app.packageName)
                     .addCategory(Intent.CATEGORY_DEFAULT)
                 assertEquals("$action $mime", ShareActivity::class.java.name,
