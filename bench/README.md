@@ -17,6 +17,31 @@ many bytes go up per minute of recording, with no real transcription calls.
   (`analyze.mjs`, which also decodes the audio the server got and compares its length, speech
   length and loudness with the clip).
 
+## Live network comparison
+
+From the repository root on Linux or WSL, use Node 22+, FFmpeg with libopus, iproute2 with netem,
+ethtool and permission to create private network namespaces. The first command tests the connections
+with HEAD requests only. The second sends 240 paid transcriptions (0.267 hours of synthetic audio).
+Supply OPENROUTER_API_KEY and WFW_TEST_DEVICE through the environment. Use a dedicated, temporary
+test device with a limited grant for the Worker and remove it after the run. The script does not
+create grants or change billing settings.
+
+```sh
+node bench/network.mjs --check
+node bench/network.mjs --live > bench/network.log
+```
+
+Each of ten network conditions runs in its own namespace. Linux applies delay, rate limits and loss
+to a local TCP leg in each direction. A relay forwards encrypted bytes to the real hosts. DNS and the
+Worker's call to OpenRouter are outside the simulation. Loss and jitter vary independently on the
+two routes. The test models network trouble, without simulating a mobile radio or Android scheduling.
+
+Each JSON line pairs direct OpenRouter (d) with the production Worker (w) using identical audio
+and a fresh connection per route. ms runs from scheduled Stop to the full response. setupMs overlaps
+speech. Compare the median of w.ms minus d.ms per pair. Worker processing is account-ms plus
+prepare-ms, which includes reserve-ms. OpenRouter time is openrouter-ms. Both paths include separate
+model calls, so a single pair cannot isolate network overhead. No audio or transcripts are logged.
+
 ## Where the delays come from
 
 The app's own `upload_timing` events in PostHog, last 30 days to 2026-12-07 (read only, aggregates):
