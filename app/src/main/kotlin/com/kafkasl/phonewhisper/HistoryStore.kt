@@ -2,6 +2,7 @@ package com.kafkasl.phonewhisper
 
 import android.content.Context
 import android.util.Log
+import androidx.lifecycle.MutableLiveData
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -53,7 +54,7 @@ object HistoryStore {
         }
         val tmp = File(ctx.filesDir, "$FILE.tmp")
         tmp.writeText(arr.toString())
-        tmp.renameTo(file(ctx))
+        check(tmp.renameTo(file(ctx))) { "Couldn't save history" }
     }
 
     /** Drops entries older than 24 hours, with their audio, unless the person chose to keep history forever. */
@@ -91,6 +92,42 @@ object HistoryStore {
         entries.add(0, Entry(time, text, model))
         write(ctx, pruned(ctx, entries))
         time
+    }
+
+    /** A long shared recording can finish compressing while History is already open. */
+    internal val audioReady = MutableLiveData<Long>()
+
+    /** Takes ownership of the temporary decoded files. A deleted entry must never reappear. */
+    internal fun attachSharedAudio(ctx: Context, time: Long, files: List<File>) {
+        var temp: File? = null
+        try {
+            if (!alwaysSaveAudio(ctx)) return
+            val output = File.createTempFile("recording", null, ctx.cacheDir).also { temp = it }
+            val ogg = OggOpus.encodeFiles(files, output)
+            if (!ogg) output.outputStream().buffered().use { out ->
+                out.write(WavWriter.header(files.sumOf { it.length() }))
+                for (file in files) file.inputStream().use { it.copyTo(out) }
+            }
+            synchronized(lock) {
+                val entries = read(ctx)
+                val index = entries.indexOfFirst { it.time == time && it.audio == null }
+                if (index < 0 || !alwaysSaveAudio(ctx)) return
+                val dir = audioDir(ctx).apply { mkdirs() }
+                val target = File(dir, if (ogg) "$time.ogg" else "$time.wav")
+                check(output.renameTo(target))
+                try {
+                    entries[index] = entries[index].copy(audio = target.name)
+                    write(ctx, entries)
+                } catch (e: Exception) {
+                    target.delete()
+                    throw e
+                }
+            }
+            audioReady.postValue(time)
+        } finally {
+            temp?.delete()
+            files.forEach { it.delete() }
+        }
     }
 
     /**

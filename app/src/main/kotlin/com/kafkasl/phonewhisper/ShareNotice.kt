@@ -57,18 +57,26 @@ object ShareNotice {
         post(context, PROBLEM_ID, n)
     }
 
-    /** The text is copied; tapping opens History, where it is saved. */
-    fun done(context: Context, text: String, took: String) {
+    /** Background writes cannot be verified. Offer a focused copy of this exact entry. */
+    fun done(context: Context, text: String, took: String, entry: Long?, failed: Boolean) {
         cancelProgress(context)
         if (!channels(context)) return
         val history = PendingIntent.getActivity(context, 0, Intent(context, HistoryActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val n = NotificationCompat.Builder(context, RESULTS)
             .setSmallIcon(R.drawable.ic_mic)
-            .setContentTitle("Copied to clipboard, took $took")
+            .setContentTitle(if (failed) "Transcribed in $took. Couldn’t copy" else "Transcribed in $took")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text.take(1000)))
             .setContentIntent(history)
+            .apply {
+                if (entry != null) {
+                    val copy = Intent(context, HistoryActivity::class.java)
+                        .putExtra(HistoryActivity.COPY_ENTRY, entry)
+                    addAction(0, "Copy", PendingIntent.getActivity(context, 1, copy,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
+                }
+            }
             .setAutoCancel(true)
             .build()
         post(context, DONE_ID, n)

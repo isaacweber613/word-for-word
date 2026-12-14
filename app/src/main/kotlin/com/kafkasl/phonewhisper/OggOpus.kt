@@ -5,6 +5,7 @@ import android.media.MediaFormat
 import android.os.Build
 import android.util.Log
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteOrder
 import java.util.concurrent.LinkedBlockingQueue
 import kotlin.concurrent.thread
@@ -43,6 +44,30 @@ object OggOpus {
             null
         } finally {
             encoder?.release()
+        }
+    }
+
+    /** Combine shared audio in order without holding a whole recording in memory. */
+    fun encodeFiles(files: List<File>, destination: File): Boolean {
+        if (Build.VERSION.SDK_INT < 29) return false
+        return try {
+            destination.outputStream().buffered().use { out ->
+                val encoder = Encoder(BIT_RATE) { bytes, _ -> out.write(bytes) }
+                try {
+                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                    for (file in files) file.inputStream().use { input ->
+                        while (true) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            encoder.feed(buffer, 0, n)
+                        }
+                    }
+                    encoder.finish()
+                } finally { encoder.release() }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Couldn't compress shared audio; saving WAV", e)
+            false
         }
     }
 

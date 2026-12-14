@@ -1,7 +1,5 @@
 package com.kafkasl.phonewhisper
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Intent
 import android.media.MediaPlayer
 import android.net.Uri
@@ -14,10 +12,10 @@ import android.text.TextDirectionHeuristics
 import android.text.TextPaint
 import android.text.TextUtils
 import android.text.format.DateUtils
-import android.text.method.LinkMovementMethod
 import android.text.style.ClickableSpan
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -135,6 +133,7 @@ class HistoryActivity : AppCompatActivity() {
 
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(list)
+        HistoryStore.audioReady.observe(this) { render() }
 
         setContentView(ScrollView(this).apply {
             setBackgroundColor(attrColor(android.R.attr.colorBackground))
@@ -154,6 +153,43 @@ class HistoryActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         render()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus || !intent.hasExtra(COPY_ENTRY)) return
+        val time = intent.getLongExtra(COPY_ENTRY, -1)
+        intent.removeExtra(COPY_ENTRY)
+        val entry = HistoryStore.all(this).firstOrNull { it.time == time }
+        if (entry != null) copyTranscript(entry)
+        else Toast.makeText(this, "This transcription is no longer in History", Toast.LENGTH_LONG).show()
+    }
+
+    private fun copyTranscript(entry: HistoryStore.Entry) {
+        val text = entry.text
+        if (text.isEmpty()) return
+        if (TranscriptClipboard.copy(this, text, hasWindowFocus()) == TranscriptClipboard.Result.VERIFIED) {
+            // Android 13+ shows a clipboard preview itself.
+            if (android.os.Build.VERSION.SDK_INT < 33) Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+            return
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Couldn’t confirm the copy")
+            .setMessage("The clipboard didn’t return the full text. Your transcription is still in History.")
+            .setPositiveButton("Try again") { _, _ ->
+                // The dialog owns focus until it closes. Verify once History has it back.
+                intent.putExtra(COPY_ENTRY, entry.time)
+            }
+            .setNeutralButton("Share text") { _, _ ->
+                try {
+                    startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND)
+                        .setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), null))
+                } catch (_: Exception) {
+                    Toast.makeText(this, "Couldn’t share this text. Use Export history.", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     override fun onPause() {
@@ -269,13 +305,7 @@ class HistoryActivity : AppCompatActivity() {
                     textSize = 12f
                     setTextColor(attrColor(android.R.attr.textColorSecondary))
                 })
-                val copyText = {
-                    if (e.text.isNotEmpty()) {
-                        (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
-                            .setPrimaryClip(ClipData.newPlainText("Transcription", e.text))
-                        Toast.makeText(this@HistoryActivity, "Copied", Toast.LENGTH_SHORT).show()
-                    }
-                }
+                val copyText = { copyTranscript(e) }
                 val askDelete = {
                     android.app.AlertDialog.Builder(this@HistoryActivity)
                         .setMessage(if (e.text.isEmpty()) "Delete this recording?" else "Delete this transcription?")
@@ -301,9 +331,25 @@ class HistoryActivity : AppCompatActivity() {
                     textSize = 16f
                     setTextIsSelectable(false)
                     if (e.text.isNotEmpty()) {
-                        // The fold link sits inside the text, so the text takes its own taps.
-                        movementMethod = LinkMovementMethod.getInstance()
-                        setOnClickListener { copyText() }
+                        // LinkMovementMethod and a view click listener both fire on the same tap.
+                        // Dispatch once, keeping normal scrolling, long press and accessibility spans.
+                        var link: ClickableSpan? = null
+                        setOnTouchListener { _, event ->
+                            link = if (event.actionMasked == MotionEvent.ACTION_UP) {
+                                val line = layout.getLineForVertical(event.y.toInt() - totalPaddingTop + scrollY)
+                                val x = event.x - totalPaddingLeft + scrollX
+                                if (x in layout.getLineLeft(line)..layout.getLineRight(line)) {
+                                    val offset = getOffsetForPosition(event.x, event.y)
+                                    (text as? Spanned)?.getSpans(offset, offset, ClickableSpan::class.java)?.firstOrNull()
+                                } else null
+                            } else null
+                            false
+                        }
+                        setOnClickListener {
+                            val tapped = link
+                            link = null
+                            if (tapped != null) tapped.onClick(this) else copyText()
+                        }
                         setOnLongClickListener { askDelete() }
                         addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ -> fold(v as TextView, e) }
                     }
@@ -396,8 +442,9 @@ class HistoryActivity : AppCompatActivity() {
         return text
     }
 
-    private companion object {
+    companion object {
+        internal const val COPY_ENTRY = "copy_history_entry"
         /** How many lines a History entry shows before it is opened (Isaac, 2026-12-13). */
-        const val COLLAPSED_LINES = 4
+        private const val COLLAPSED_LINES = 4
     }
 }

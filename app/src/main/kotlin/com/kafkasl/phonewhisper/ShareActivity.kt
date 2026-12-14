@@ -2,8 +2,6 @@ package com.kafkasl.phonewhisper
 
 import android.Manifest
 import android.app.AlertDialog
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -53,6 +51,8 @@ class ShareActivity : AppCompatActivity() {
     private var skipped = 0
     /** The current file as 16 kHz mono PCM, kept in the app's cache until it's done. */
     @Volatile private var pcm: File? = null
+    private val recordings = mutableListOf<File>()
+    private var keepAudio = false
     /** How many bytes of [pcm] are transcribed, and the text of those pieces. */
     private var done = 0L
     private val texts = mutableListOf<String>()
@@ -111,6 +111,7 @@ class ShareActivity : AppCompatActivity() {
         dialog?.setOnDismissListener(null)
         dialog?.dismiss()
         pcm?.delete()
+        recordings.forEach { it.delete() }
         ShareNotice.cancelProgress(this)
         super.onDestroy()
     }
@@ -146,6 +147,7 @@ class ShareActivity : AppCompatActivity() {
     }
 
     private fun start() {
+        keepAudio = HistoryStore.alwaysSaveAudio(this)
         startedAt = System.currentTimeMillis()
         startedUptime = SystemClock.elapsedRealtime()
         ticker.post(tick)
@@ -187,10 +189,17 @@ class ShareActivity : AppCompatActivity() {
     private fun nextFile() {
         if (texts.isNotEmpty()) finished += texts.joinToString(" ")
         texts.clear()
-        pcm?.delete()
-        pcm = null
+        releaseFile()
         fileIndex++
         decodeNext()
+    }
+
+    /** Only keep successfully decoded files with completed audio, including a stopped take. */
+    private fun releaseFile() {
+        val file = pcm ?: return
+        pcm = null
+        if (keepAudio && done > 0 && HistoryStore.alwaysSaveAudio(this)) recordings.add(file)
+        else file.delete()
     }
 
     /** Sends the next piece of the file, or moves to the next file when there is none left. */
@@ -285,16 +294,40 @@ class ShareActivity : AppCompatActivity() {
         val paragraphs = finished + listOfNotNull(texts.takeIf { it.isNotEmpty() }?.joinToString(" "))
         if (paragraphs.isEmpty()) { fail(if (skipped > 0) NOT_AUDIO else NO_WORDS); return }
         val text = paragraphs.joinToString("\n\n")
-        try { HistoryStore.add(this, text, model) } catch (e: Exception) { Log.w(TAG, "Couldn't save to history", e) }
-        (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
-            .setPrimaryClip(ClipData.newPlainText("Word for Word", text))
+        releaseFile()
+        val entry = try { HistoryStore.add(this, text, model) } catch (e: Exception) {
+            Log.w(TAG, "Couldn't save to history", e)
+            null
+        }
+        if (entry != null && recordings.isNotEmpty() && HistoryStore.alwaysSaveAudio(this)) {
+            val sources = recordings.toList()
+            recordings.clear()
+            val app = applicationContext
+            thread(name = "shared-history-audio") {
+                try { HistoryStore.attachSharedAudio(app, entry, sources) }
+                catch (e: Exception) {
+                    Log.w(TAG, "Couldn't save shared audio", e)
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(app, "Saved the text but couldn’t save the audio", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+        val focused = hasWindowFocus() || dialog?.window?.decorView?.hasWindowFocus() == true
+        val copy = TranscriptClipboard.copy(this, text, focused)
         if (notice == null && skipped > 0) notice = "Couldn't read the sound in $skipped of the files."
         // Android 13 and newer show their own "copied" preview.
-        val message = notice ?: if (Build.VERSION.SDK_INT < 33) "Copied to clipboard" else null
+        val message = when {
+            entry == null -> "Couldn’t save to History"
+            copy == TranscriptClipboard.Result.FAILED -> "Couldn’t confirm the copy. Tap the text in History to retry."
+            notice != null -> notice
+            copy == TranscriptClipboard.Result.VERIFIED && Build.VERSION.SDK_INT < 33 -> "Copied to clipboard"
+            else -> null
+        }
         message?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
         // Done while he was in another app: the notification says so, and opens History.
         if (startedAt > 0 && !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-            ShareNotice.done(this, text, elapsed())
+            ShareNotice.done(this, text, elapsed(), entry, copy == TranscriptClipboard.Result.FAILED)
         }
         finish()
     }
