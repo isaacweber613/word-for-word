@@ -6,8 +6,16 @@ import android.content.Intent
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
+import android.text.Layout
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.StaticLayout
+import android.text.TextDirectionHeuristics
+import android.text.TextPaint
 import android.text.TextUtils
 import android.text.format.DateUtils
+import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -261,56 +269,14 @@ class HistoryActivity : AppCompatActivity() {
                     textSize = 12f
                     setTextColor(attrColor(android.R.attr.textColorSecondary))
                 })
-                val body = TextView(this@HistoryActivity).apply {
+                val copyText = {
                     if (e.text.isNotEmpty()) {
-                        text = e.text
-                        maxLines = if (e.time in expanded) Int.MAX_VALUE else COLLAPSED_LINES
-                        ellipsize = if (e.time in expanded) null else TextUtils.TruncateAt.END
-                    } else {
-                        text = "Not typed: ${e.error ?: "the transcription failed"}"
-                        setTextColor(attrColor(android.R.attr.textColorSecondary))
-                    }
-                    textSize = 16f
-                    setTextIsSelectable(false)
-                }
-                addView(body)
-                // Only a text too long for the four lines gets a way to open it.
-                val more = TextView(this@HistoryActivity).apply {
-                    text = if (e.time in expanded) "Show less" else "Show more"
-                    textSize = 14f
-                    setTextColor(attrColor(com.google.android.material.R.attr.colorPrimary))
-                    setPadding(0, dp(6), 0, dp(2))
-                    visibility = if (e.time in expanded) View.VISIBLE else View.GONE
-                    isFocusable = true
-                    setOnClickListener {
-                        if (e.time in expanded) {
-                            expanded.remove(e.time)
-                            body.maxLines = COLLAPSED_LINES
-                            body.ellipsize = TextUtils.TruncateAt.END
-                            text = "Show more"
-                        } else {
-                            expanded.add(e.time)
-                            body.maxLines = Int.MAX_VALUE
-                            body.ellipsize = null
-                            text = "Show less"
-                        }
+                        (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
+                            .setPrimaryClip(ClipData.newPlainText("Transcription", e.text))
+                        Toast.makeText(this@HistoryActivity, "Copied", Toast.LENGTH_SHORT).show()
                     }
                 }
-                addView(more)
-                if (e.text.isNotEmpty()) body.post {
-                    val laidOut = body.layout ?: return@post
-                    val cut = laidOut.lineCount > 0 &&
-                        laidOut.getEllipsisCount(laidOut.lineCount - 1) > 0
-                    if (e.time !in expanded) more.visibility = if (cut) View.VISIBLE else View.GONE
-                }
-                HistoryStore.audioFile(this@HistoryActivity, e)?.let { addView(audioActions(e, it)) }
-                setOnClickListener {
-                    if (e.text.isEmpty()) return@setOnClickListener
-                    (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
-                        .setPrimaryClip(ClipData.newPlainText("Transcription", e.text))
-                    Toast.makeText(this@HistoryActivity, "Copied", Toast.LENGTH_SHORT).show()
-                }
-                setOnLongClickListener {
+                val askDelete = {
                     android.app.AlertDialog.Builder(this@HistoryActivity)
                         .setMessage(if (e.text.isEmpty()) "Delete this recording?" else "Delete this transcription?")
                         .setPositiveButton("Delete") { _, _ ->
@@ -323,8 +289,111 @@ class HistoryActivity : AppCompatActivity() {
                         .show()
                     true
                 }
+                val body = TextView(this@HistoryActivity).apply {
+                    if (e.text.isNotEmpty()) {
+                        text = e.text
+                        maxLines = if (e.time in expanded) Int.MAX_VALUE else COLLAPSED_LINES
+                        ellipsize = if (e.time in expanded) null else TextUtils.TruncateAt.END
+                    } else {
+                        text = "Not typed: ${e.error ?: "the transcription failed"}"
+                        setTextColor(attrColor(android.R.attr.textColorSecondary))
+                    }
+                    textSize = 16f
+                    setTextIsSelectable(false)
+                    if (e.text.isNotEmpty()) {
+                        // The fold link sits inside the text, so the text takes its own taps.
+                        movementMethod = LinkMovementMethod.getInstance()
+                        setOnClickListener { copyText() }
+                        setOnLongClickListener { askDelete() }
+                        addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ -> fold(v as TextView, e) }
+                    }
+                }
+                addView(body)
+                HistoryStore.audioFile(this@HistoryActivity, e)?.let { addView(audioActions(e, it)) }
+                setOnClickListener { copyText() }
+                setOnLongClickListener { askDelete() }
             })
         }
+    }
+
+    /**
+     * Shows [e]'s text as four lines ending with a "Show more" link on the fourth line, or the
+     * whole text ending with "Show less" once opened (Isaac, 2026-12-14). A text that fits in the
+     * four lines is left as it is, with no link. Runs after the row is laid out, once per width.
+     */
+    private fun fold(body: TextView, e: HistoryStore.Entry) {
+        val width = body.width - body.totalPaddingLeft - body.totalPaddingRight
+        if (width <= 0 || e.text.isEmpty() || body.tag == width) return
+        body.tag = width
+        val text = e.text
+        if (e.time in expanded) {
+            body.maxLines = Int.MAX_VALUE
+            body.ellipsize = null
+            body.text = withLink(text, "Show less") {
+                expanded.remove(e.time); body.tag = null; fold(body, e)
+            }
+            return
+        }
+        val cut = foldCut(body, width, text) ?: run {
+            body.maxLines = Int.MAX_VALUE
+            body.ellipsize = null
+            body.text = text
+            return
+        }
+        body.maxLines = Int.MAX_VALUE
+        body.ellipsize = null
+        body.text = withLink(truncated(text, cut), "Show more") {
+            expanded.add(e.time); body.tag = null; fold(body, e)
+        }
+    }
+
+    /** Where to cut [text] so the words, an ellipsis and "Show more" fit in [COLLAPSED_LINES] lines; null if it already fits. */
+    private fun foldCut(body: TextView, width: Int, text: String): Int? {
+        fun lines(s: CharSequence) = StaticLayout.Builder.obtain(s, 0, s.length, body.paint, width)
+            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+            .setTextDirection(TextDirectionHeuristics.FIRSTSTRONG_LTR)
+            .setBreakStrategy(body.breakStrategy)
+            .setHyphenationFrequency(body.hyphenationFrequency)
+            .setIncludePad(false)
+            .build()
+            .lineCount
+        if (lines(text) <= COLLAPSED_LINES) return null
+        var lo = 0
+        var hi = text.length - 1
+        while (lo < hi) {
+            val mid = (lo + hi + 1) / 2
+            if (lines(withLink(truncated(text, mid), "Show more") {}) <= COLLAPSED_LINES) lo = mid else hi = mid - 1
+        }
+        return lo
+    }
+
+    /** [text] up to [cut], ending cleanly, with an ellipsis when something is left out. */
+    private fun truncated(text: String, cut: Int): String {
+        if (cut >= text.length) return text
+        var head = text.substring(0, cut).trimEnd()
+        // Don't stop in the middle of a word.
+        if (cut < text.length && !text[cut].isWhitespace()) {
+            val at = maxOf(head.lastIndexOf(' '), head.lastIndexOf('\n'))
+            if (at > 0) head = head.substring(0, at).trimEnd()
+        }
+        return "$head\u2026"
+    }
+
+    /** [head] followed by a tappable [label] in the accent color. */
+    private fun withLink(head: String, label: String, onTap: () -> Unit): CharSequence {
+        val color = attrColor(com.google.android.material.R.attr.colorPrimary)
+        val text = SpannableStringBuilder(head)
+        if (head.isNotEmpty()) text.append(' ')
+        val start = text.length
+        text.append(label)
+        text.setSpan(object : ClickableSpan() {
+            override fun onClick(widget: View) = onTap()
+            override fun updateDrawState(ds: TextPaint) {
+                ds.color = color
+                ds.isUnderlineText = false
+            }
+        }, start, text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        return text
     }
 
     private companion object {
