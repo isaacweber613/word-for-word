@@ -71,6 +71,11 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="audio/*" />
                 <data android:mimeType="application/ogg" />
+                <!-- Some senders classify .amr recordings as binary attachments. Android
+                     matches SEND by MIME type only. AudioDecoder checks the actual content. -->
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/amr" />
+                <data android:mimeType="application/x-amr" />
                 <data android:mimeType="video/*" />
             </intent-filter>
         </activity>
