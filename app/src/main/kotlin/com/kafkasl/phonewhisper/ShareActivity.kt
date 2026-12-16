@@ -98,10 +98,22 @@ class ShareActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         when (intent.action) {
             ACTION_STOP -> stop()
-            // More files shared while these are going: they join the end of the list.
-            Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> { files += shared(intent).orEmpty(); refresh() }
-            // The notification was tapped: show the progress again if it was hidden.
-            else -> if (startedAt > 0 && dialog?.isShowing != true) showProgress()
+            // More files shared while these are going: they join the end of the list. Sharing brings
+            // this screen forward; when the notification shows the progress it goes back behind
+            // (Isaac, 2026-12-15: "It's supposed to be just a notification").
+            Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> {
+                files += shared(intent).orEmpty()
+                if (working && canHide()) {
+                    dialog?.dismiss()
+                    dialog = null
+                    progress = null
+                    showProgress()
+                } else {
+                    refresh()
+                }
+            }
+            // The notification was tapped: show the progress box.
+            else -> if (startedAt > 0 && dialog?.isShowing != true) showProgress(box = true)
         }
     }
 
@@ -152,7 +164,6 @@ class ShareActivity : AppCompatActivity() {
         startedUptime = SystemClock.elapsedRealtime()
         ticker.post(tick)
         showProgress()
-        if (canHide()) moveTaskToBack(true)
         decodeNext()
     }
 
@@ -392,10 +403,21 @@ class ShareActivity : AppCompatActivity() {
         }
     }
 
-    /** Shows the progress box with its timer and Stop. Backing out of it hides it when the notification can take over. */
-    private fun showProgress() {
+    /**
+     * Shows the progress. When the notification can show it, the screen goes behind and no box
+     * appears; the box only comes up when the notification is tapped ([box]). Otherwise the box
+     * with its timer and Stop stays up. Backing out of the box hides it again.
+     */
+    private fun showProgress(box: Boolean = false) {
         working = true
         if (progress != null) { refresh(); return }
+        if (!box && canHide()) {
+            dialog?.dismiss()
+            dialog = null
+            refresh()
+            moveTaskToBack(true)
+            return
+        }
         val pad = (24 * resources.displayMetrics.density).toInt()
         val labelView = TextView(this).apply {
             textSize = 16f
