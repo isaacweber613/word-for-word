@@ -24,8 +24,10 @@ KS="$HOME/.android/debug.keystore"
   assembleBrowserRelease assembleSelfInstallRelease -q
 
 ADB="$SDK/platform-tools/adb.exe"; [ -e "$ADB" ] || ADB="$SDK/platform-tools/adb"
-# Only this app's own emulator: other projects run theirs on this PC too (2026-11-25).
-AVD="${WFW_AVD:-FlashDim_Pixel_10_Pro_XL_API_37}"
+# Only this app's own emulator: other projects run theirs on this PC too (2026-11-25). Since 2026-12-16 not
+# FlashDim_Pixel_10_Pro_XL_API_37: the Lakefront bus door app made itself that emulator's device owner in kiosk mode
+# (lock task), so no other screen opens there and ShareBatchTest waited for ever.
+AVD="${WFW_AVD:-wfw_instant_bench_api37}"
 SERIAL=""
 for s in $("$ADB" devices | awk '/^emulator-/ && $2 == "device" { print $1 }'); do
   [ "$("$ADB" -s "$s" emu avd name 2>/dev/null | head -1 | tr -d '\r')" = "$AVD" ] && { SERIAL=$s; break; }

@@ -154,9 +154,11 @@ object YiddishServer {
      * thread. [progress] gets how much of the file is typed out, 0 to 1, when the PC says.
      * [fileSeconds] is the whole shared file's length: Isaac (2026-12-16) wants anything longer than 3 minutes typed
      * on the cloud copy, so the Worker sends every piece of a long file there, its short last piece too.
+     * [speakers]: Speaker labels on (Isaac, 2026-12-16; [Speakers]): the answer has each word's speaker and each
+     * speaker's voice centre, in [TranscriberClient.Result.job].
      */
     fun transcribeJob(context: Context, wav: ByteArray, appVersion: String, install: String, source: String,
-                      fileSeconds: Double, progress: (Double) -> Unit): TranscriberClient.Result {
+                      fileSeconds: Double, speakers: Boolean = false, progress: (Double) -> Unit): TranscriberClient.Result {
         FreeMinutes.register(context)
         fun start() = FreeMinutes.identify(Request.Builder(), context)
             .url("$BASE/api/job")
@@ -165,6 +167,7 @@ object YiddishServer {
             .header("x-app-version", appVersion)
             .header("x-install", install)
             .header("x-file-seconds", String.format(java.util.Locale.ROOT, "%.1f", fileSeconds))
+            .apply { if (speakers) header("x-speakers", "1") }
             .post(wav.toRequestBody("audio/wav".toMediaType()))
             .build()
         var job: String? = null
@@ -207,7 +210,7 @@ object YiddishServer {
                 continue
             }
             if (json.optString("error").isNotBlank()) return failure(context, 500, json)
-            return TranscriberClient.Result(json.optString("text", ""), null)
+            return TranscriberClient.Result(json.optString("text", ""), null, job = json)
         }
     }
 

@@ -23,7 +23,9 @@ object TranscriberClient {
                       /** The model Word for Word's server picked and that answered (its X-Model header). */
                       val servedBy: String? = null,
                       /** How a failed request may be tried again (see [retryFor]); [Retry.NONE] when it can't. */
-                      val retry: Retry = Retry.NONE)
+                      val retry: Retry = Retry.NONE,
+                      /** A Yiddish shared file's whole answer (its words and speakers; [Speakers.parse]). */
+                      val job: org.json.JSONObject? = null)
 
     /**
      * How a failed request may be tried again: as the whole file, buffered (its streamed or raw Ogg shape wasn't

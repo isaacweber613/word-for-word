@@ -90,6 +90,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cloudModelRowSub: TextView
     private lateinit var verbatimRow: LinearLayout
     private lateinit var languageRow: LinearLayout
+    private lateinit var speakersRow: LinearLayout
     private lateinit var languageRowSub: TextView
     private lateinit var promptRowSub: TextView
     private lateinit var promptRow: LinearLayout
@@ -207,6 +208,20 @@ class MainActivity : AppCompatActivity() {
         languageRow = settingsRow("Language", "") { pickLanguage() }
         languageRowSub = languageRow.findViewWithTag("subtitle")
         transcriptionPage.addView(languageRow)
+
+        // Isaac (2026-12-16): who said what in files shared to the app, only with Yiddish picked (Speakers).
+        val speakersSwitch = MaterialSwitch(this).apply {
+            isChecked = prefs().getBoolean(Speakers.PREF, false)
+            isClickable = false
+        }
+        speakersRow = settingsRow("Speaker labels",
+            "Files you share show who said what. Name a speaker in History and their voice keeps that name next time",
+            speakersSwitch) {
+            val on = !speakersSwitch.isChecked
+            prefs().edit().putBoolean(Speakers.PREF, on).apply()
+            speakersSwitch.isChecked = on
+        }
+        transcriptionPage.addView(speakersRow)
 
         // Isaac (2026-12-01), off by default: words are typed at each pause while you keep talking,
         // and silent pauses are never sent (PauseSplitter). Turning it on downloads the 1.2 MB
@@ -1055,6 +1070,7 @@ class MainActivity : AppCompatActivity() {
         val modelLanguages = TranscriberClient.languagesFor(cloudModel)
         languageRow.visibility = if (useLocal) View.GONE else View.VISIBLE
         val language = prefs().getString("language", "auto") ?: "auto"
+        speakersRow.visibility = if (!useLocal && YiddishServer.enabled(prefs())) View.VISIBLE else View.GONE
         languageRowSub.text = when {
             language == "yi" && YiddishServer.available(this) -> "Yiddish: hold the mic button for Yiddish. A quick tap stays Auto"
             language in modelLanguages -> TranscriberClient.LANGUAGES[language]

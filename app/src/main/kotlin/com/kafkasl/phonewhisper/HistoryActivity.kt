@@ -288,6 +288,40 @@ class HistoryActivity : AppCompatActivity() {
         action("Share") { share(f) }
     }
 
+    /**
+     * Names for a shared file's speakers (Isaac, 2026-12-16). Each name is kept with that voice on this phone, so a
+     * later shared file with a voice alike enough ([Speakers.MATCH]) shows the name; an empty name stays "Speaker N".
+     */
+    private fun nameSpeakers(e: HistoryStore.Entry, labels: Speakers.Labels) {
+        val fields = labels.prints.indices.map { k ->
+            com.google.android.material.textfield.TextInputLayout(this).apply {
+                hint = "Speaker ${k + 1}"
+                helperText = labels.sample(k).takeIf { it.isNotEmpty() }?.let { "“$it …”" }
+                addView(com.google.android.material.textfield.TextInputEditText(context).apply {
+                    setText(labels.names.getOrNull(k).orEmpty())
+                    isSingleLine = true
+                })
+            }
+        }
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), 0)
+            fields.forEach { addView(it) }
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Name speakers")
+            .setView(ScrollView(this).apply { addView(form) })
+            .setPositiveButton("Save") { _, _ ->
+                val names = fields.map { it.editText?.text?.toString()?.trim()?.takeIf { n -> n.isNotEmpty() } }
+                names.forEachIndexed { k, n -> if (n != null && n != labels.names.getOrNull(k)) Speakers.remember(this, n, labels.prints[k]) }
+                val named = labels.withNames(names)
+                HistoryStore.update(this, e.time) { it.copy(text = named.text(), speakers = named.toJson().toString()) }
+                render()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun render() {
         list.removeAllViews()
         val entries = HistoryStore.all(this)
@@ -356,6 +390,17 @@ class HistoryActivity : AppCompatActivity() {
                 }
                 addView(body)
                 HistoryStore.audioFile(this@HistoryActivity, e)?.let { addView(audioActions(e, it)) }
+                e.speakers?.let { Speakers.Labels.fromJson(org.json.JSONObject(it)) }?.let { labels ->
+                    addView(TextView(this@HistoryActivity).apply {
+                        text = "Name speakers"
+                        textSize = 15f
+                        setTextColor(attrColor(com.google.android.material.R.attr.colorPrimary))
+                        setPadding(0, dp(8), dp(24), dp(4))
+                        background = selectable()
+                        isFocusable = true
+                        setOnClickListener { nameSpeakers(e, labels) }
+                    }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+                }
                 setOnClickListener { copyText() }
                 setOnLongClickListener { askDelete() }
             })

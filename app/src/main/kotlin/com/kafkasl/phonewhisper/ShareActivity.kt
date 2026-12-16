@@ -55,6 +55,8 @@ class ShareActivity : AppCompatActivity() {
         @Volatile var done = 0L
         @Volatile var at = 0L
         val texts = mutableListOf<String>()
+        /** With Speaker labels: its turns (the share's speaker number, text; -1 for a piece typed without them). */
+        val turns = mutableListOf<Pair<Int, String>>()
         var state = State.WAITING
         var paused = false
     }
@@ -76,6 +78,10 @@ class ShareActivity : AppCompatActivity() {
     private var answered = false
     private var submitted: android.app.Dialog? = null
     private var model = ""
+    /** Speaker labels (Isaac, 2026-12-16): on in settings for Yiddish shares; the share's speakers; any piece had them. */
+    private val speakersOn by lazy { Speakers.enabled(getSharedPreferences("phonewhisper", MODE_PRIVATE)) }
+    private val speakerShare = Speakers.Share()
+    private var labelled = false
     /** Shown with the result, for example that the Yiddish model was off. */
     @Volatile private var notice: String? = null
     /** When transcribing started (0 before): wall clock for the notification, uptime for the box. */
@@ -368,7 +374,7 @@ class ShareActivity : AppCompatActivity() {
         val base = task.done
         // The whole file's length (16 kHz 16-bit PCM, 32,000 bytes a second), so its short last piece goes where the rest did.
         val result = YiddishServer.transcribeJob(app, wav, BuildConfig.VERSION_NAME, install, "app-share",
-                task.total / 32000.0) { f ->
+                task.total / 32000.0, speakersOn) { f ->
             ui { if (!stopping) { task.at = base + (f * piece.size).toLong(); refresh() } }
         }
         if (closed || stopping) return
@@ -378,7 +384,7 @@ class ShareActivity : AppCompatActivity() {
                 val seconds = Math.round(piece.size / 3200.0) / 10.0
                 Analytics.track("transcribed", mapOf("model" to "yiddish-pc",
                     "seconds" to seconds, "backup_model" to false, "free_minutes" to false))
-                pieceDone(task, piece.size, result.text, "yiddish-pc")
+                pieceDone(task, piece.size, result.text, "yiddish-pc", if (speakersOn) Speakers.parse(result.job) else null)
             } else if (YiddishServer.isOff(result)) {
                 yiddish = false
                 notice = YiddishServer.OFF_NOTICE
@@ -476,11 +482,13 @@ class ShareActivity : AppCompatActivity() {
         }
     }
 
-    private fun pieceDone(task: Task, pieceSize: Int, text: String?, model: String) {
+    private fun pieceDone(task: Task, pieceSize: Int, text: String?, model: String, speakers: Speakers.Piece? = null) {
         if (stopping) return
         if (text != null) {
             task.texts += text.trim()
             this.model = model
+            if (speakers != null) { task.turns += speakerShare.add(speakers); labelled = true }
+            else if (text.isNotBlank()) task.turns += -1 to text.trim()
         }
         task.done += pieceSize
         task.at = task.done
@@ -527,7 +535,11 @@ class ShareActivity : AppCompatActivity() {
             return
         }
         stopping = true
-        val text = paragraphs.joinToString("\n\n")
+        // Speaker labels: names given earlier in History for voices alike enough (Speakers.MATCH)
+        val labels = if (labelled) speakerShare.prints.let { p ->
+            Speakers.Labels(tasks.sortedBy { it.index }.filter { it.texts.isNotEmpty() }.map { it.turns.toList() }, p, Speakers.names(this, p))
+        } else null
+        val text = labels?.text() ?: paragraphs.joinToString("\n\n")
         val sources = mutableListOf<File>()
         for (task in tasks.sortedBy { it.index }) {
             val file = task.pcm ?: continue
@@ -535,7 +547,7 @@ class ShareActivity : AppCompatActivity() {
             if (keepAudio && task.done > 0 && HistoryStore.alwaysSaveAudio(this)) sources += file else file.delete()
         }
         val entry = try {
-            HistoryStore.add(this, text, model)
+            HistoryStore.add(this, text, model, labels?.toJson())
         } catch (e: Exception) {
             Log.w(TAG, "Couldn't save to history", e)
             null

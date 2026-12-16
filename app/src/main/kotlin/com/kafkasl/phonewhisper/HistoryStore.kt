@@ -19,7 +19,9 @@ import java.io.File
  */
 object HistoryStore {
     /** [text] is empty and [error] says why when the recording couldn't be typed. */
-    data class Entry(val time: Long, val text: String, val model: String, val audio: String? = null, val error: String? = null)
+    data class Entry(val time: Long, val text: String, val model: String, val audio: String? = null, val error: String? = null,
+                     /** A shared file's speakers ([Speakers.Labels.toJson]), so they can be named later. */
+                     val speakers: String? = null)
 
     const val ALWAYS_SAVE_AUDIO = "always_save_audio"
     private const val TAG = "PhoneWhisper"
@@ -40,7 +42,8 @@ object HistoryStore {
         MutableList(arr.length()) { i ->
             val o = arr.getJSONObject(i)
             Entry(o.getLong("time"), o.getString("text"), o.optString("model"),
-                o.optString("audio").ifEmpty { null }, o.optString("error").ifEmpty { null })
+                o.optString("audio").ifEmpty { null }, o.optString("error").ifEmpty { null },
+                o.optJSONObject("speakers")?.toString())
         }
     } catch (e: Exception) {
         mutableListOf()
@@ -50,7 +53,10 @@ object HistoryStore {
         val arr = JSONArray()
         entries.forEach {
             arr.put(JSONObject().put("time", it.time).put("text", it.text).put("model", it.model)
-                .apply { it.audio?.let { a -> put("audio", a) }; it.error?.let { e -> put("error", e) } })
+                .apply {
+                    it.audio?.let { a -> put("audio", a) }; it.error?.let { e -> put("error", e) }
+                    it.speakers?.let { s -> put("speakers", JSONObject(s)) }
+                })
         }
         val tmp = File(ctx.filesDir, "$FILE.tmp")
         tmp.writeText(arr.toString())
@@ -86,10 +92,10 @@ object HistoryStore {
     }
 
     /** Returns the new entry's time, which [update] uses to find it again. */
-    fun add(ctx: Context, text: String, model: String): Long = synchronized(lock) {
+    fun add(ctx: Context, text: String, model: String, speakers: JSONObject? = null): Long = synchronized(lock) {
         val time = System.currentTimeMillis()
         val entries = read(ctx)
-        entries.add(0, Entry(time, text, model))
+        entries.add(0, Entry(time, text, model, speakers = speakers?.toString()))
         write(ctx, pruned(ctx, entries))
         time
     }
