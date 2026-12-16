@@ -366,7 +366,9 @@ class ShareActivity : AppCompatActivity() {
         val app = applicationContext
         val install = YiddishServer.installId(app)
         val base = task.done
-        val result = YiddishServer.transcribeJob(app, wav, BuildConfig.VERSION_NAME, install, "app-share") { f ->
+        // The whole file's length (16 kHz 16-bit PCM, 32,000 bytes a second), so its short last piece goes where the rest did.
+        val result = YiddishServer.transcribeJob(app, wav, BuildConfig.VERSION_NAME, install, "app-share",
+                task.total / 32000.0) { f ->
             ui { if (!stopping) { task.at = base + (f * piece.size).toLong(); refresh() } }
         }
         if (closed || stopping) return

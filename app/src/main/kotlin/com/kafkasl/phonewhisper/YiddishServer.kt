@@ -152,9 +152,11 @@ object YiddishServer {
      * back. Like the try page, a shared file starts a job on the PC (POST /api/job) and asks for it
      * every 3 s (POST /api/job/status), or 5 s after a failed ask. Blocks; call it off the main
      * thread. [progress] gets how much of the file is typed out, 0 to 1, when the PC says.
+     * [fileSeconds] is the whole shared file's length: Isaac (2026-12-16) wants anything longer than 3 minutes typed
+     * on the cloud copy, so the Worker sends every piece of a long file there, its short last piece too.
      */
     fun transcribeJob(context: Context, wav: ByteArray, appVersion: String, install: String, source: String,
-                      progress: (Double) -> Unit): TranscriberClient.Result {
+                      fileSeconds: Double, progress: (Double) -> Unit): TranscriberClient.Result {
         FreeMinutes.register(context)
         fun start() = FreeMinutes.identify(Request.Builder(), context)
             .url("$BASE/api/job")
@@ -162,6 +164,7 @@ object YiddishServer {
             .header("x-client", source)
             .header("x-app-version", appVersion)
             .header("x-install", install)
+            .header("x-file-seconds", String.format(java.util.Locale.ROOT, "%.1f", fileSeconds))
             .post(wav.toRequestBody("audio/wav".toMediaType()))
             .build()
         var job: String? = null
