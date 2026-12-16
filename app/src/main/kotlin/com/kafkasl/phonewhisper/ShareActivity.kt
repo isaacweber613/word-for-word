@@ -81,6 +81,8 @@ class ShareActivity : AppCompatActivity() {
     /** Speaker labels (Isaac, 2026-12-16): on in settings for Yiddish shares; the share's speakers; any piece had them. */
     private val speakersOn by lazy { Speakers.enabled(getSharedPreferences("phonewhisper", MODE_PRIVATE)) }
     private val speakerShare = Speakers.Share()
+    /** Some of the text came from the Yiddish model: it goes to the website history when signed in (WebAccount). */
+    private var typedYiddish = false
     private var labelled = false
     /** Shown with the result, for example that the Yiddish model was off. */
     @Volatile private var notice: String? = null
@@ -484,6 +486,7 @@ class ShareActivity : AppCompatActivity() {
 
     private fun pieceDone(task: Task, pieceSize: Int, text: String?, model: String, speakers: Speakers.Piece? = null) {
         if (stopping) return
+        if (text != null && model == "yiddish-pc") typedYiddish = true
         if (text != null) {
             task.texts += text.trim()
             this.model = model
@@ -546,6 +549,8 @@ class ShareActivity : AppCompatActivity() {
             task.pcm = null
             if (keepAudio && task.done > 0 && HistoryStore.alwaysSaveAudio(this)) sources += file else file.delete()
         }
+        // Signed in to the website: the text (with its speaker labels, as History shows it) goes to its history too.
+        if (typedYiddish) WebAccount.save(this, text, tasks.sumOf { it.done } / 32000.0)
         val entry = try {
             HistoryStore.add(this, text, model, labels?.toJson())
         } catch (e: Exception) {

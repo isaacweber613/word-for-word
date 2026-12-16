@@ -179,6 +179,9 @@ class WhisperAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         instance = this
+        // Texts for the website that waited for the internet go once it is back (WebAccount).
+        WebAccount.watchNetwork(this)
+        WebAccount.flush(this)
         handler.post { onStateChanged?.invoke() }
         showOverlay()
         applyShortcutSettings()
@@ -1303,6 +1306,8 @@ class WhisperAccessibilityService : AccessibilityService() {
         YiddishServer.transcribe(this, WavWriter.encode(pcm), appVersion, install) { result ->
             if (!result.text.isNullOrBlank()) {
                 Analytics.track("transcribed", mapOf("model" to "yiddish-pc", "seconds" to seconds, "backup_model" to false, "free_minutes" to false))
+                // Signed in to the website (WebAccount): the text goes to its history too.
+                WebAccount.save(this, result.text, seconds)
                 handleTranscriptionResult(result.text, "yiddish-pc", pcm)
             } else if (YiddishServer.isOff(result)) {
                 yiddishTake = false

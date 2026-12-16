@@ -1,6 +1,6 @@
 # Privacy policy for Word for Word
 
-Last updated: November 24, 2026. Developer: Isaac Weber.
+Last updated: December 16, 2026. Developer: Isaac Weber.
 
 Word for Word is an Android dictation app. You tap a floating button, speak, and the app types your exact words into the text box you're in.
 
@@ -34,6 +34,10 @@ With Yiddish selected, sharing an audio or video file asks if it is Yiddish. If 
 
 To stop sending recordings for training, use a quick tap or the normal shortcut, or pick another language. This does not delete takes already sent. If neither the PC nor the cloud copy is available, the recording uses the normal cloud model instead, through the free-minute server when applicable. A quick tap uses the normal cloud model without Yiddish training.
 
+### Saving Yiddish texts to a website account
+
+With Yiddish selected, you can sign in to yiddishvoicetotext.com, the developer's Yiddish transcription website, to keep your Yiddish texts in your history there. Android shows the Google accounts on your phone and you pick one. Google then gives the app a sign-in token with that account's name, email address and profile picture, and the app sends it to the website. The website finds or makes the account with that email address and gives the app a key that can only add texts to it; the app keeps that key in its private storage. After each Yiddish take, including shared files, the app sends the text (with speaker labels if you turned them on), its length and the time to that account, where it shows in your history and is kept until you delete it there. The recording itself is not sent to the website. Texts made while offline wait on the phone until it is back online. Nothing is charged for saving. Tap the same settings row to sign out, which stops this phone's key and drops texts not yet sent; the website's account page deletes the account and its texts. The website's privacy policy, at yiddishvoicetotext.com/privacy, also applies.
+
 ## What stays on your phone
 
 - **Your OpenRouter API key**, stored in the app's private storage.
@@ -66,7 +70,7 @@ PostHog never receives your recordings, your words, your transcription history, 
 
 ## Data collection
 
-Word for Word has no accounts, no ads, and no crash reporting. The developer's services process free-minute recordings in transit and retain Yiddish takes and usage records as described above. Your own OpenRouter API key is not sent to the developer's servers.
+Word for Word has no accounts of its own, no ads, and no crash reporting. The optional sign-in above is an account on the developer's website. The developer's services process free-minute recordings in transit and retain Yiddish takes and usage records as described above. Your own OpenRouter API key is not sent to the developer's servers.
 
 Network services, including Cloudflare, OpenRouter, model providers, and PostHog, receive network metadata such as your internet address. Their terms and privacy policies also apply. Analytics retention depends on the hosted PostHog project; this app does not enforce a remote deletion schedule.
 

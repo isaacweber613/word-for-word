@@ -91,6 +91,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var verbatimRow: LinearLayout
     private lateinit var languageRow: LinearLayout
     private lateinit var speakersRow: LinearLayout
+    private lateinit var webAccountRow: LinearLayout
     private lateinit var languageRowSub: TextView
     private lateinit var promptRowSub: TextView
     private lateinit var promptRow: LinearLayout
@@ -222,6 +223,11 @@ class MainActivity : AppCompatActivity() {
             speakersSwitch.isChecked = on
         }
         transcriptionPage.addView(speakersRow)
+
+        // Isaac (2026-12-16): with Yiddish picked, sign in with one of the phone's Google accounts and the Yiddish
+        // texts also go to that account's history on the website (WebAccount). Android's account sheet, no browser.
+        webAccountRow = settingsRow("Save to yiddishvoicetotext.com", "") { webAccountTapped() }
+        transcriptionPage.addView(webAccountRow)
 
         // Isaac (2026-12-01), off by default: words are typed at each pause while you keep talking,
         // and silent pauses are never sent (PauseSplitter). Turning it on downloads the 1.2 MB
@@ -440,6 +446,29 @@ class MainActivity : AppCompatActivity() {
         checkForUpdate()
         loadFreeMinutes()
         if (historyExportJob != null) showHistoryExportProgress()
+        WebAccount.flush(this)
+    }
+
+    /** Signed out: the phone's Google accounts in Android's sheet. Signed in: sign out, or delete the account there. */
+    private fun webAccountTapped() {
+        val email = WebAccount.email(this)
+        if (email == null) {
+            WebAccount.signIn(this) { problem ->
+                if (problem != null) Toast.makeText(this, problem, Toast.LENGTH_LONG).show()
+                refresh()
+            }
+            return
+        }
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+            .setTitle("yiddishvoicetotext.com")
+            .setMessage("Signed in as $email. New Yiddish texts are saved to your history there.")
+            .setPositiveButton("Sign out") { _, _ -> WebAccount.signOut(this); refresh() }
+            .setNeutralButton("Delete account") { _, _ ->
+                try { startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("${WebAccount.SITE}/account"))) }
+                catch (_: Exception) { Toast.makeText(this, "${WebAccount.SITE}/account", Toast.LENGTH_LONG).show() }
+            }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     override fun onPause() {
@@ -1071,6 +1100,10 @@ class MainActivity : AppCompatActivity() {
         languageRow.visibility = if (useLocal) View.GONE else View.VISIBLE
         val language = prefs().getString("language", "auto") ?: "auto"
         speakersRow.visibility = if (!useLocal && YiddishServer.enabled(prefs())) View.VISIBLE else View.GONE
+        webAccountRow.visibility = speakersRow.visibility
+        webAccountRow.findViewWithTag<TextView>("subtitle").text = WebAccount.email(this)
+            ?.let { "Signed in as $it. Your Yiddish texts are saved to your history there" }
+            ?: "Sign in with Google to keep your Yiddish texts in your history there"
         languageRowSub.text = when {
             language == "yi" && YiddishServer.available(this) -> "Yiddish: hold the mic button for Yiddish. A quick tap stays Auto"
             language in modelLanguages -> TranscriberClient.LANGUAGES[language]

@@ -5,6 +5,8 @@
     <!-- A short buzz when the keyboard shortcut starts or stops recording. -->
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Sends texts waiting for the website once the phone is back online (WebAccount.watchNetwork). -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- The timer and progress while shared files are transcribed behind other apps (ShareNotice.kt). -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
