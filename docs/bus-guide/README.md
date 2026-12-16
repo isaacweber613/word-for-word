@@ -2,7 +2,7 @@
 
 > **Audience:** Any future AI coding agent or engineer inheriting this repository cold.
 > **Repository:** `isaacweber613/word-for-word` (public GitHub repo, default branch `main`; forked from `kafkasl/phone-whisper`).
-> **Last verified:** 2026-12-08 against `v0.9.36` (`versionCode = 73`, commit `118ef24b`).
+> **Last verified:** 2026-12-16 against `v0.9.50` (`versionCode = 87`, commit `32db5259`).
 
 ## Executive Summary
 
@@ -13,7 +13,7 @@
 3. Transcribe speech verbatim (no LLM rewriting) via OpenRouter speech-to-text models—either directly with the user's own OpenRouter API key, or through Word for Word's Cloudflare Worker proxy (`server/`) for Google Play free minutes, paid subscriptions, and link-based access grants (with `X-Recording-Id` idempotent holds).
 4. Optionally run **Live transcription** (off by default): either splitting cloud takes at 500 ms pauses via an on-device pure-Kotlin Silero VAD v6 (`SileroVad.kt`, `PauseSplitter.kt`) or—when the user enters their own ElevenLabs API key—streaming directly over WebSocket to ElevenLabs Scribe v3 Live (`ElevenLabsLive.kt`) with in-place partial updates on Android 13+.
 5. Type the exact words at the cursor (Android 13+ Accessibility IME `commitText`, falling back to `ACTION_SET_TEXT`, paste, or clipboard copy).
-6. Transcribe single or multiple shared audio/video files in the background with a notification timer/Stop control (`ShareActivity`, `ShareNotice`) and support optional Yiddish dictation routed to an external Yiddish speech model Worker (`yiddishtry`).
+6. Transcribe single or multiple shared audio/video files in the background—decoding in batches, encoding Ogg Opus asynchronously, and uploading all cloud files in parallel with notification-only progress (`ShareActivity`, `ShareNotice`), verified clipboard copy (`TranscriptClipboard`), optional shared-audio retention, and one-ZIP History export (`HistoryExport`)—plus optional Yiddish dictation routed to an external Yiddish speech model Worker (`yiddishtry`).
 
 ### Distribution & Live Surfaces
 
@@ -36,7 +36,7 @@
 
 | Task | Command | Notes |
 | --- | --- | --- |
-| **Android unit tests (all flavors)** | `./gradlew testBrowserDebugUnitTest testPlayDebugUnitTest compileSelfInstallDebugKotlin` | Same gate as `.github/workflows/check.yml`. |
+| **Android unit tests (all flavors)** | `./gradlew testBrowserDebugUnitTest testPlayDebugUnitTest compileSelfInstallDebugKotlin` | Same three tasks as `.github/workflows/check.yml` (which runs each flavor on its own runner). |
 | **Build GitHub release APKs + emulator speed test + publish** | `./scripts/release.sh <notes-file>` | Runs unit tests, builds `browser` & `selfInstall` release APKs, runs `AfterStopSpeedTest` on emulator (`<50 ms` gate), signs with debug key, creates GitHub release. |
 | **Build signed Google Play AAB** | `./scripts/play-bundle.sh` | Requires gitignored `keystore.properties`. Outputs & verifies `WordForWordPlay.aab`. |
 | **Build test Play APK against local/preview server** | `./gradlew assemblePlayDebug -PserviceUrl=http://localhost:8787` | Pair with `adb reverse tcp:8787 tcp:8787`. Never set `-PserviceUrl` for releases. |
@@ -97,7 +97,7 @@ Read only the files needed for your current task:
 | [`codebase-map.md`](codebase-map.md) | Full annotated directory tree, all Android/Worker entry points, and module-by-module symbol reference (including flavor overrides and legacy upstream files). |
 | [`decisions.md`](decisions.md) | Architectural Decision Records (ADRs) from git history and code comments, plus hard invariants ("NEVER break these"). |
 | [`access-and-ops.md`](access-and-ops.md) | Service & dashboard map, secrets/env-var inventory (names & storage locations only), local testing runbook, release/deploy pipelines, and failure recovery. |
-| [`roadmap.md`](roadmap.md) | Verified state as of 2026-12-08, open PRs/branches, known caveats/tech debt, and prioritized next steps through Play production launch. |
+| [`roadmap.md`](roadmap.md) | Verified state as of 2026-12-16, open PRs/branches, known caveats/tech debt, and prioritized next steps through Play production launch. |
 | [`READ-THIS-LAST.md`](READ-THIS-LAST.md) | Candid orientation: the 5 most fragile parts of the codebase, common time-wasting pitfalls, and an exact "first 5 minutes" checklist. |
 
 ### Existing Authoritative Repository Docs

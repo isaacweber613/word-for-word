@@ -1,17 +1,17 @@
 # Current Status, In-Flight Work & Continuation Plan
 
-> **Verified snapshot date:** 2026-12-08
-> **HEAD on `main`:** `118ef24b` (`0.9.36`, `versionCode = 73`)
+> **Verified snapshot date:** 2026-12-16
+> **HEAD on `main`:** `32db5259` (`0.9.50`, `versionCode = 87`)
 
 ## 1. Verified Current State (Live & Working)
 
-| Area | Status as of 2026-12-08 | Evidence |
+| Area | Status as of 2026-12-16 | Evidence |
 | --- | --- | --- |
-| **Latest GitHub Release** | **`v0.9.36`** published 2026-12-08 (`WordForWord.apk` + `WordForWordSelfUpdate.apk`) | `gh release list -R isaacweber613/word-for-word` + `app/build.gradle.kts` (`versionCode = 73`). Adds `0.9.34` (0.5 s discard pill), `0.9.35` (multi-file share + background transcription with `ShareNotice` timer/Stop), and `0.9.36` (PR #4: upload while recording, Silero pause trimming, raw `audio/ogg` upload, `X-Recording-Id` idempotent holds). |
+| **Latest GitHub Release** | **`v0.9.50`** published 2026-12-16 (`WordForWord.apk` + `WordForWordSelfUpdate.apk`) | `gh release list -R isaacweber613/word-for-word` + `app/build.gradle.kts` (`versionCode = 87`). Since `0.9.36`, adds server attempt deadlines & Google timeouts (`0.9.37`), OkHttp `fastFallback` (`0.9.39`), single-ZIP History export (`0.9.40`–`0.9.41`), streaming/timing optimizations (`0.9.42`–`0.9.43`), AMR binary shares (`0.9.44`), 4-line History folding (`0.9.45`–`0.9.46`), verified clipboard copy & shared audio retention (`0.9.47`), notification-only share progress (`0.9.48`), parallel shared cloud batches (`0.9.49`), and batched decode + async multi-core Opus encode (`0.9.50`). |
 | **Google Play Testing & Production Application** | Every release uploads to **Internal + Closed testing together**. **Production access application submitted 2026-12-07 9:09 AM** (1,754 dictations over 14 days from 9 phones with stats on; 64 off; Google review usually <=7 days). | `docs/play-store/production-application.md` (`9912fd77`), `AGENTS.md`. |
-| **Cloudflare Worker (`word-for-word`)** | Live with `REQUIRE_INTEGRITY = "true"`, `FREE_SECONDS_PER_MONTH = "1800"`, Play Billing (`monthly` + `extra_hours_4`), atomic holds (`recording_holds` with `X-Recording-Id` `claim`/`claimed` + `yiddish_takes`), `HEAD /v1/transcriptions` (`X-Accepts-Audio: ogg`) + raw `audio/ogg` + 32 MB body cap, packet-level `audioLength`, S/PDIF burst rejection, refund clawbacks, access links, dual Play App Signing keys in `ASSET_LINKS`, unverified-device rejection on `/v1/purchases`, Google HTTP `408`/`429` transient handling, and `Yiddish` RPC. | `server/wrangler.jsonc`, `server/schema.sql`, `server/src/index.ts`, `server/src/store.ts`, `server/src/google.ts`. |
+| **Cloudflare Worker (`word-for-word`)** | Live with `REQUIRE_INTEGRITY = "true"`, `FREE_SECONDS_PER_MONTH = "1800"`, Play Billing (`monthly` + `extra_hours_4`), one-round-trip atomic holds (`recording_holds` with `X-Recording-Id` `claim`/`claimed` + `yiddish_takes`), parallel device-token verification, `HEAD /v1/transcriptions` (`X-Accepts-Audio: ogg`, `X-Worker-At`) + raw `audio/ogg` + 32 MB body cap, packet-level `audioLength`, S/PDIF burst rejection, per-attempt OpenRouter deadlines + `X-Worker-*`/`X-OpenRouter-*` stage timing headers, 10 s Google timeouts, refund clawbacks, access links, dual Play App Signing keys in `ASSET_LINKS`, unverified-device rejection on `/v1/purchases`, Google HTTP `408`/`429` transient handling, and `Yiddish` RPC. | `server/wrangler.jsonc`, `server/schema.sql`, `server/src/index.ts`, `server/src/store.ts`, `server/src/google.ts`. |
 | **Static Site & Privacy Policy** | `docs/privacy.html` auto-publishes via `.github/workflows/privacy.yml` (`v5` actions); `site/` Worker serves `docs/` at `nuchemweber.com/wordforword*`. | `.github/workflows/privacy.yml`, `site/wrangler.jsonc`. |
-| **CI** | `.github/workflows/check.yml` builds and runs Android unit tests on pushes to `app/**` and Gradle files. | `.github/workflows/check.yml`. |
+| **CI** | `.github/workflows/check.yml` runs each flavor (`browser` unit tests, `play` unit tests, `selfInstall` Kotlin compile) on its own runner in parallel (`fail-fast: false`) on branch pushes to `app/**` and Gradle files, skipping duplicate `v*` tag runs (#5). | `.github/workflows/check.yml`. |
 
 ## 2. Open PRs, Issues & Branches
 
@@ -22,10 +22,10 @@
   - **Status & known gap:** Split out of PR #1 because it is a UX behavior change requiring product approval. Has one documented edge case: in apps that recreate their entire window on rotation, switching chats *after* rotating and *before* text arrives can still match the new chat's box. Closing that gap requires tracking focus immediately post-rotation (with emulator verification) and rebasing onto `main`'s `0.9.33` IME `commitText` + Live transcription (`typeDraft`) text-insertion flow.
 
 ### Open GitHub Issues (0)
-- No open issues on `isaacweber613/word-for-word` as of 2026-12-08.
+- No open issues on `isaacweber613/word-for-word` as of 2026-12-16.
 
 ### Remote Branches
-- `origin/main` — production trunk (`118ef24b`, `v0.9.36`).
+- `origin/main` — production trunk (`32db5259`, `v0.9.50`).
 - `origin/review/type-into-start-box` — active branch for open PR #3.
 - `origin/bold/instant-text`, `origin/review/bug-security-pass`, `origin/review/server-security-money`, `origin/t3/5008901a`, `origin/t3/fix-grok-text-insertion` — already merged into `main` (PRs #1, #2, #4); safe to prune once confirmed no longer referenced.
 
@@ -46,10 +46,10 @@
 
 ## 4. Prioritized Step-by-Step Continuation Plan
 
-### Step 1 — Verify `0.9.36` on Play Internal & Closed Testing and Watch Production Review
-1. Confirm `WordForWordPlay.aab` (`versionCode = 73`, `0.9.36`) is uploaded to **both Internal testing and Closed testing** in Play Console (omit Yiddish from Play release notes), and confirm the `recording_holds` D1 migration (`recording`, `settled_at`, `recording_holds_recording`) + `server/` Worker deploy are live.
+### Step 1 — Verify `0.9.50` on Play Internal & Closed Testing and Watch Production Review
+1. Confirm `WordForWordPlay.aab` (`versionCode = 87`, `0.9.50`) is uploaded to **both Internal testing and Closed testing** in Play Console (omit Yiddish from Play release notes), and confirm the latest `server/` Worker deploy is live.
 2. Monitor email / Play Console for Google's decision on the **2026-12-07 Production access application** (usually <=7 days). Once approved, reconcile `docs/play-store/listing.md` and `docs/play-store/declarations.md` with current behavior before publishing the production release.
-3. Watch PostHog for spikes in `transcription_failed`, `live_failed`, `typed_dropped`, `device_check` refusals, or `upload_timing` regressions after the `0.9.36` streaming-upload rollout.
+3. Watch PostHog for spikes in `transcription_failed`, `live_failed`, `typed_dropped`, `device_check` refusals, or `upload_timing` regressions after the `0.9.47`–`0.9.50` share-pipeline rollout.
 
 ### Step 2 — Resolve Open PR #3 (`review/type-into-start-box`)
 1. Confirm with the maintainer whether "always type into the start box (clipboard if switched)" is desired over current "type at current cursor" behavior.

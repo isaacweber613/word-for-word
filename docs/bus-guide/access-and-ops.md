@@ -57,7 +57,7 @@ Used only when running `server/test/yiddish-e2e.test.ts` alongside the separate 
 # Run all unit tests + compile all three flavors (matches GitHub Actions check.yml)
 ./gradlew testBrowserDebugUnitTest testPlayDebugUnitTest compileSelfInstallDebugKotlin
 ```
-> **Low-RAM fallback:** If a local machine is memory-constrained, push to a branch—`.github/workflows/check.yml` compiles and runs unit tests automatically on `ubuntu-latest`.
+> **Low-RAM fallback:** If a local machine is memory-constrained, push to a branch—`.github/workflows/check.yml` runs each of the three flavor tasks on its own `ubuntu-latest` runner in parallel (`fail-fast: false`, skipping duplicate `v*` tag pushes).
 
 ### 3.2 Testing Against a Local or Preview Worker
 ```bash

@@ -58,7 +58,7 @@ flowchart TD
 
 ## 2. Core Dictation, Hold & Text Insertion Flow
 
-This sequence shows the critical path for a standard cloud dictation through Word for Word's server (the Play build with no user API key, or any build using an access link). Since `0.9.36` (PR #4), `CloudTranscription.Take` trims long (>1 s) quiet stretches with Silero VAD (`SpeechGate`), compresses via `OggOpus.Stream`, and streams the upload *while recording* starting with the first Ogg page (raw `audio/ogg` + `X-Options` when `HEAD /v1/transcriptions` advertises `X-Accepts-Audio: ogg`, else chunked base64 JSON), so only the final page remains at stop. Each recording sends a UUID `X-Recording-Id` so retries hold and count once. A side cancel `✕` overlay lets the user discard standard takes mid-recording (feedback pill shows 0.5 s).
+This sequence shows the critical path for a standard cloud dictation through Word for Word's server (the Play build with no user API key, or any build using an access link). `CloudTranscription.Take` trims long (>1 s) quiet stretches with Silero VAD (`SpeechGate`), compresses via `OggOpus.Stream`, and streams the upload *while recording* starting with the first Ogg page (raw `audio/ogg` + `X-Options` when `HEAD /v1/transcriptions` advertises `X-Accepts-Audio: ogg`, else chunked base64 JSON; OkHttp `fastFallback` races alternate TCP routes without duplicating audio), so only the final page remains at stop. Each recording sends a UUID `X-Recording-Id` so retries hold and count once. On the Worker, token verification overlaps D1 plan loading, holds reserve in one D1 round trip, OpenRouter attempts enforce per-model deadlines so a slow primary falls through to backups, and responses emit stage timing headers (`X-Worker-*`, `X-OpenRouter-*`). A side cancel `✕` overlay lets the user discard standard takes mid-recording (feedback pill shows 0.5 s).
 
 ```mermaid
 sequenceDiagram
@@ -96,7 +96,7 @@ sequenceDiagram
             OR-->>Worker: JSON transcript + usage.seconds + usage.cost
         end
         Worker->>Worker: ctx.waitUntil(store.settle(hold, planSeconds))
-        Worker-->>Client: 200 JSON + X-Model header
+        Worker-->>Client: 200 JSON + X-Model + X-Worker-*/X-OpenRouter-* timing headers
         par Async settlement
             Worker->>D1: Reconcile charged - held & mark recording_holds settled (kept RECORDING_REUSE_MS if named)
         end
@@ -175,9 +175,9 @@ All 12 tables live in D1 database `word-for-word`:
 | **Main preferences** | `SharedPreferences("phonewhisper")` | `api_key`, `elevenlabs_key`, `cloud_model`, `custom_models`, `verbatim`, `language`, `type_while_talking`, `vibrate`, `analytics`, `keep_history_forever`, `always_save_audio`, `show_with_cursor`, `cursor_hidden_apps`, `known_placeholders`, `shortcut_enabled`, `shortcut_keys`, `shortcut_yiddish_keys`, `shortcut_hold_ms`, `shortcut_block_key`, `acc_disclosure_agreed`, `acc_setup_phase`, `yiddish_training_consent`, `yiddish_install`, `device_token`, `access_code`, `access_who`, `plan_subscribed`, `plan_out`, `plan_out_month`. |
 | **Button positions** | `SharedPreferences("button_positions")` | Per-package overlay edge and vertical fraction (`"L,0.5"` or `"R,0.5"`). |
 | **Transcription history** | `filesDir/history.json` | JSON array of `{time, text, model, audio?, error?}` entries, atomically written via `.tmp` rename. Pruned at 24 hours unless `keep_history_forever` is true. |
-| **Saved audio** | `filesDir/audio/<time>.ogg\|wav` | Kept automatically for failed transcriptions and for all dictations when `always_save_audio` is enabled. Shared via `FileProvider` (`${applicationId}.files`). |
+| **Saved audio** | `filesDir/audio/<time>.ogg\|wav` | Kept automatically for failed transcriptions and for all dictations and shared files (`HistoryStore.attachSharedAudio`, async) when `always_save_audio` is enabled. Shared via `FileProvider` (`${applicationId}.files`) or exported into a single ZIP via SAF (`HistoryExport.kt`). |
 | **On-demand VAD weights** | `filesDir/silero-vad-v6.bin` | 1.2 MB little-endian float32 Silero VAD v6 weights downloaded in the background from GitHub `main` (SHA-256 verified) on first dictation (for pause trimming) or when enabling Live transcription. |
-| **Temporary decode & debug cache** | `cacheDir/pcm*`, `cacheDir/shared*`, `cacheDir/update.apk`, `filesDir/fake-mic.pcm` (debug only) | Ephemeral decoded PCM for `ShareActivity` (deleted in `onDestroy`), downloaded APK for `selfInstall`, and optional 16 kHz PCM mic override used only in debug emulator tests. |
+| **Temporary decode & debug cache** | `cacheDir/pcm*`, `cacheDir/shared*`, `cacheDir/recording*`, `cacheDir/update.apk`, `filesDir/fake-mic.pcm` (debug only) | Ephemeral decoded PCM for `ShareActivity` (deleted in `onDestroy` or after `attachSharedAudio`), temp encode outputs, downloaded APK for `selfInstall`, and optional 16 kHz PCM mic override used only in debug emulator tests. |
 
 ## 5. Security & Trust Boundaries
 

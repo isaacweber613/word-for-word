@@ -81,9 +81,24 @@ This file records the major architectural decisions found in git history, `AGENT
 - **Decision:** Replace the single long settings screen and blue section headers in `MainActivity` with in-place pages (`page()`, `openPage()`) sharing a top back arrow (`BackBar.kt`, also used by `HistoryActivity`), and hide the `Status` row once setup is complete.
 - **Why:** As settings grew (Live transcription, ElevenLabs key, cursor-visibility exceptions, shortcuts, billing, privacy, backup), grouped pages keep the top-level screen uncluttered while Android's system back gesture naturally returns to the main page.
 
-### ADR-14: Multi-File Background Share With Notification Timer (0.9.35)
-- **Decision:** Accept `ACTION_SEND_MULTIPLE` in `ShareActivity` (transcribing files in order, one paragraph per file, one History entry), move the share screen behind the calling app when notifications + the accessibility service are active, and display elapsed timer, progress, and Stop in `ShareNotice`. Do **not** set `excludeFromRecents` on `ShareActivity`.
-- **Why:** Users sharing long voice notes want to return to their chat immediately without staring at a modal progress dialog; Android trimmed the hidden task within 0.5 s (`recent-task-trimmed`) when `excludeFromRecents` was enabled.
+### ADR-14: Parallel Multi-File Background Share, Batched Decode/Async Encode & Notification-Only Progress (0.9.35, 0.9.47–0.9.50)
+- **Decision:**
+  - Accept `ACTION_SEND_MULTIPLE` (including AMR binary attachments via `application/octet-stream` / `application/*amr`, `0.9.44`) in `ShareActivity`, keeping each file's chunks and final paragraphs in share order inside one History entry.
+  - Send all shared cloud files concurrently (`0.9.49`, 4 codec slots, OkHttp `maxRequestsPerHost = 32` / `maxRequests = 64`, one failure question per batch; `ShareBatchTest`), while Yiddish PC jobs remain sequential.
+  - Decode shared files by packing multiple codec frames per `MediaCodec` input buffer (`AudioDecoder`, validated against track duration with a one-frame fallback; Ogg Opus input left unbatched) and encode shared Ogg Opus via async `MediaCodec.Callback` with one encoder slot per CPU core (`OggOpus.encode`, `0.9.50`), while keeping `OggOpus.Stream` synchronous for live dictation.
+  - Move `ShareActivity` behind the calling app when notifications + the accessibility service are active, showing progress **only** in `ShareNotice` (`0.9.48`: never create the progress dialog unless the user taps the notification, and send a second share straight back behind). Give the Yiddish share prompt a Cancel button and a fading `"Submitted"` confirmation before moving behind. Do **not** set `excludeFromRecents` on `ShareActivity`.
+  - When `always_save_audio` is enabled, attach compressed shared audio asynchronously (`HistoryStore.attachSharedAudio`, `0.9.47`) without resurrecting deleted entries.
+- **Why:**
+  - Users sharing batches of voice notes (e.g., 13 files) previously waited ~30 s decoding one 20 ms AMR/AAC frame per codec buffer, ~15 s encoding Opus, and sequential network round trips; batching + async encode + parallel uploads cut 60 s AMR-NB decode from 3.4 s to 0.2 s, AAC from 1.2 s to 0.15 s, Opus encode from 1.6 s to 1.0 s, and overlap all cloud requests.
+  - A second share while one was running previously popped the hidden progress box over the active app (`0.9.48`); Android also trimmed the hidden task within 0.5 s (`recent-task-trimmed`) when `excludeFromRecents` was enabled.
+
+### ADR-15: Verified Transcript Clipboard Copy (`TranscriptClipboard.kt`, 0.9.47)
+- **Decision:** Wrap transcript copies in `TranscriptClipboard.copy()`, which reads back `primaryClip` when the window is focused (`VERIFIED` / `UNVERIFIED` / `FAILED`) and retries once within the same tap on mismatch. Because Android 10+ blocks background apps from reading the clipboard, `ShareNotice.done()` surfaces copy failures in its title and adds a `Copy` action opening `HistoryActivity` (`COPY_ENTRY`) for a focused verified copy; unconfirmed copies in `HistoryActivity` offer **Try again** and **Share text** dialogs instead of claiming success.
+- **Why:** A successful `setPrimaryClip()` call does not guarantee the full transcript landed (e.g., binder transaction limits on very long transcripts or dropped background writes), and retrying unfocused writes later would risk overwriting something the user copied in another app.
+
+### ADR-16: Single-ZIP History Export (`HistoryExport.kt`, 0.9.40–0.9.41)
+- **Decision:** Provide an **Export history** row under **Export and import** (`MainActivity`) that streams all retained entries oldest-first into one user-picked SAF ZIP (`NNNN_<date>_<time>.txt`, original `.ogg`/`.wav` bytes stored uncompressed for Ogg, plus `index.json` and UTF-8 `index.csv` with SHA-256 and audio status) on a background thread with cancellation.
+- **Why:** Lets users archive dictations together with their recordings offline using Android's file picker—no storage permissions, no uploads, and no mutation of History.
 
 ---
 
