@@ -137,8 +137,13 @@ object TranscriberClient {
     internal var serverUrl = BuildConfig.SERVICE_URL + "/v1/transcriptions"
     internal var openRouterUrl = "https://openrouter.ai/api/v1/audio/transcriptions"
 
+    // Up to 32 requests in flight at once: a shared batch sends all its files together
+    // (ShareActivity), not five at a time. OkHttp's default per-host limit is 5.
     internal val client = OkHttpClient.Builder()
-        // Race alternate addresses when a TCP connection stalls. Only the winner sends audio.
+        .dispatcher(okhttp3.Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 32
+        })
         .fastFallback(true)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(70, TimeUnit.SECONDS)

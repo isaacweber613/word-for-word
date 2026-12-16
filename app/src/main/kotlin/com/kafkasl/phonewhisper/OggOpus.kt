@@ -30,12 +30,18 @@ object OggOpus {
     /** The most microphone audio held while the encoder stalls: 5 s of 16 kHz 16-bit PCM (see Stream). */
     private const val MAX_QUEUED_BYTES = 5 * RATE * 2
 
+    /** Bounds concurrent MediaCodec Opus encoders, like [OggOpus.Encoder] instances, to what phones support comfortably. */
+    private val encoderSlots = java.util.concurrent.Semaphore(4)
+
     /** [wav] is 16 kHz, 16-bit mono with a 44-byte header, as WavWriter makes it. Null on failure. */
     fun encode(wav: ByteArray, bitRate: Int = BIT_RATE): ByteArray? {
         if (Build.VERSION.SDK_INT < 29 || wav.size <= 44) return null
         var encoder: Encoder? = null
+        var held = false
         val out = ByteArrayOutputStream()
         return try {
+            encoderSlots.acquire()
+            held = true
             encoder = Encoder(bitRate) { bytes, _ -> out.write(bytes) }
             encoder.feed(wav, 44, wav.size - 44)
             if (encoder.finish()) out.toByteArray() else null
@@ -44,13 +50,17 @@ object OggOpus {
             null
         } finally {
             encoder?.release()
+            if (held) encoderSlots.release()
         }
     }
 
     /** Combine shared audio in order without holding a whole recording in memory. */
     fun encodeFiles(files: List<File>, destination: File): Boolean {
         if (Build.VERSION.SDK_INT < 29) return false
+        var held = false
         return try {
+            encoderSlots.acquire()
+            held = true
             destination.outputStream().buffered().use { out ->
                 val encoder = Encoder(BIT_RATE) { bytes, _ -> out.write(bytes) }
                 try {
@@ -68,6 +78,8 @@ object OggOpus {
         } catch (e: Exception) {
             Log.w(TAG, "Couldn't compress shared audio; saving WAV", e)
             false
+        } finally {
+            if (held) encoderSlots.release()
         }
     }
 
