@@ -13,6 +13,7 @@ class MonoResamplerTest {
         val out = ByteArrayOutputStream()
         val r = MonoResampler(2, 48000, out)
         repeat(48000) { r.add(1000); r.add(3000) }
+        r.flush()
         val bytes = out.toByteArray()
         assertEquals(16000 * 2, bytes.size)
         // Left and right average to 2000.
@@ -25,6 +26,7 @@ class MonoResamplerTest {
         val r = MonoResampler(1, 16000, out)
         val input = listOf(0, 1, -1, 32767, -32768, 1234)
         input.forEach { r.add(it) }
+        r.flush()
         val bytes = out.toByteArray()
         assertEquals(input, input.indices.map { sample(bytes, it) })
     }
@@ -33,6 +35,7 @@ class MonoResamplerTest {
         val out = ByteArrayOutputStream()
         val r = MonoResampler(1, 8000, out)
         repeat(8000) { r.add(-500) }
+        r.flush()
         val bytes = out.toByteArray()
         assertEquals(16000 * 2, bytes.size)
         assertEquals(-500, sample(bytes, 7))
@@ -42,6 +45,7 @@ class MonoResamplerTest {
         val out = ByteArrayOutputStream()
         val r = MonoResampler(1, 44100, out)
         repeat(44100) { r.add(100) }
+        r.flush()
         assertEquals(16000.0, out.size() / 2.0, 1.0)
     }
 }

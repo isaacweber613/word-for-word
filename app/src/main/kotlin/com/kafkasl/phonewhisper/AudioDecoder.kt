@@ -47,50 +47,72 @@ object AudioDecoder {
 
     /** Reads the file [open] points the extractor at and writes its sound to [pcm]. */
     private fun decode(pcm: File, open: (MediaExtractor) -> Unit) {
-        val extractor = MediaExtractor()
-        try {
-            open(extractor)
-        } catch (e: Exception) {
-            extractor.release()
-            throw e
+        // One frame per codec buffer costs a binder round trip per 20 ms of sound: an hour-long
+        // recording takes minutes. Feeding a whole input buffer of frames at once cuts that to a
+        // fraction (AMR-NB: 4.1 s to 85 ms for 60 s on the emulator). If a decoder doesn't take
+        // batches, or gives back less than its own duration says, fall back to one frame each.
+        if (Build.VERSION.SDK_INT >= 28) {
+            try {
+                if (decodeTo(pcm, open, batch = true)) return
+            } catch (e: Exception) {
+                Log.i("PhoneWhisper", "Batched audio decode failed; decoding one frame at a time", e)
+            }
         }
-        pcm.outputStream().buffered().use { decode(extractor, it) }
+        decodeTo(pcm, open, batch = false)
     }
 
-    /** Decodes the first sound track of [extractor] into [out] and releases it. */
-    private fun decode(extractor: MediaExtractor, out: OutputStream) {
+    /**
+     * Reads samples from [open] and writes its sound to [pcm]. With [batch], every codec input
+     * buffer holds as many consecutive samples as fit. Returns false when batching made no sense
+     * (no track duration to check, or a codec known not to take batches) or gave back too little
+     * sound for its length, so the caller tries again one frame at a time.
+     */
+    private fun decodeTo(pcm: File, open: (MediaExtractor) -> Unit, batch: Boolean): Boolean {
+        val extractor = MediaExtractor()
         var started: MediaCodec? = null
         try {
+            open(extractor)
             val track = (0 until extractor.trackCount).first {
                 extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
             }
             extractor.selectTrack(track)
             val format = extractor.getTrackFormat(track)
-            val codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!).also { started = it }
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
+            val expected = if (batch) {
+                try {
+                    val duration = format.getLong(MediaFormat.KEY_DURATION)
+                    if (duration > 0) duration / 1000 * 32 else 0L
+                } catch (e: Exception) { 0L }
+            } else 0L
+            if (batch && (expected <= 0 || mime.contains("opus") || mime.contains("vorbis"))) return false
+            val codec = MediaCodec.createDecoderByType(mime).also { started = it }
             codec.configure(format, null, null, 0)
             codec.start()
+            pcm.outputStream().buffered().use { out -> decodeTrack(extractor, codec, out, batch) }
+            if (batch && pcm.length() * 10 < expected * 9) {
+                Log.i("PhoneWhisper", "Batched decode gave ${pcm.length()} bytes for $expected expected")
+                return false
+            }
+            return true
+        } finally {
+            try { started?.stop() } catch (_: Exception) {}
+            started?.release()
+            extractor.release()
+        }
+    }
 
+    /** Decodes the selected sound track through [codec] into [out]. */
+    private fun decodeTrack(extractor: MediaExtractor, codec: MediaCodec, out: OutputStream, batch: Boolean) {
             val info = MediaCodec.BufferInfo()
             var resampler: MonoResampler? = null
             var float = false
-            var inputDone = false
-            while (true) {
-                if (!inputDone) {
-                    val i = codec.dequeueInputBuffer(10_000)
-                    if (i >= 0) {
-                        val n = extractor.readSampleData(codec.getInputBuffer(i)!!, 0)
-                        if (n < 0) {
-                            codec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            inputDone = true
-                        } else {
-                            codec.queueInputBuffer(i, 0, n, extractor.sampleTime, 0)
-                            extractor.advance()
-                        }
-                    }
-                }
-                val o = codec.dequeueOutputBuffer(info, 10_000)
-                if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) resampler = null
-                if (o < 0) continue
+            var streamEnded = false
+            var eosSent = false
+            var outputDone = false
+
+            fun take(o: Int): Boolean {
+                if (o < 0) return false
+                if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) { resampler = null; return false }
                 val r = resampler ?: codec.outputFormat.let { f ->
                     float = Build.VERSION.SDK_INT >= 24 && f.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
                         f.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT
@@ -108,13 +130,62 @@ object AudioDecoder {
                     while (samples.hasRemaining()) r.add(samples.get().toInt())
                 }
                 codec.releaseOutputBuffer(o, false)
-                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
+                return info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
             }
-        } finally {
-            try { started?.stop() } catch (_: Exception) {}
-            started?.release()
-            extractor.release()
-        }
+
+            // Poll so feeding frames doesn't wait 10 ms for an output that isn't ready yet.
+            // Wait only when neither a buffer nor an input slot is free.
+            while (!outputDone) {
+                var progressed = false
+                if (!eosSent) {
+                    val i = codec.dequeueInputBuffer(0)
+                    if (i >= 0) {
+                        val input = codec.getInputBuffer(i)!!
+                        val capacity = input.capacity()
+                        var filled = 0
+                        var first = -1L
+                        while (!streamEnded) {
+                            if (batch) {
+                                val size = extractor.sampleSize
+                                if (size < 0) { streamEnded = true; break }
+                                if (size > capacity - filled) break
+                            }
+                            input.clear()
+                            val n = extractor.readSampleData(input, filled)
+                            if (n < 0) { streamEnded = true; break }
+                            if (first < 0) first = extractor.sampleTime
+                            filled += n
+                            extractor.advance()
+                            if (!batch) break
+                            if (filled >= capacity) break
+                        }
+                        if (filled > 0) {
+                            codec.queueInputBuffer(i, 0, filled, first, 0)
+                            progressed = true
+                        } else if (streamEnded) {
+                            codec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            eosSent = true
+                            progressed = true
+                        } else if (batch) {
+                            throw java.io.IOException("Sample larger than the decoder's input buffer")
+                        }
+                    }
+                }
+                val o = codec.dequeueOutputBuffer(info, 0)
+                if (o >= 0) {
+                    progressed = true
+                    outputDone = take(o)
+                } else if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    resampler = null
+                    progressed = true
+                }
+                if (!progressed && !outputDone) {
+                    val wait = codec.dequeueOutputBuffer(info, 10_000)
+                    if (wait >= 0) outputDone = take(wait)
+                    else if (wait == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) resampler = null
+                }
+            }
+            resampler?.flush()
     }
 }
 
@@ -130,6 +201,17 @@ internal class MonoResampler(private val channels: Int, sourceRate: Int, private
     private var count = 0
     private var frame = 0
     private var frameFill = 0
+    private val bytes = ByteArray(4096)
+    private var byteCount = 0
+
+    private fun emit(v: Int) {
+        if (byteCount + 2 > bytes.size) {
+            out.write(bytes, 0, byteCount)
+            byteCount = 0
+        }
+        bytes[byteCount++] = (v and 0xFF).toByte()
+        bytes[byteCount++] = ((v shr 8) and 0xFF).toByte()
+    }
 
     fun add(sample: Int) {
         frame += sample
@@ -142,12 +224,19 @@ internal class MonoResampler(private val channels: Int, sourceRate: Int, private
         if (phase < 1.0) return
         val v = (sum / count).toInt()
         while (phase >= 1.0) {
-            out.write(v and 0xFF)
-            out.write(v shr 8 and 0xFF)
+            emit(v)
             phase -= 1.0
         }
         sum = 0
         count = 0
+    }
+
+    /** Writes the samples still held in memory to [out]. */
+    fun flush() {
+        if (byteCount > 0) {
+            out.write(bytes, 0, byteCount)
+            byteCount = 0
+        }
     }
 }
 

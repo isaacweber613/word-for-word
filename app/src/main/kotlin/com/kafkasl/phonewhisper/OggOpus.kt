@@ -3,10 +3,13 @@ package com.kafkasl.phonewhisper
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import kotlin.concurrent.thread
 
@@ -30,26 +33,27 @@ object OggOpus {
     /** The most microphone audio held while the encoder stalls: 5 s of 16 kHz 16-bit PCM (see Stream). */
     private const val MAX_QUEUED_BYTES = 5 * RATE * 2
 
-    /** Bounds concurrent MediaCodec Opus encoders, like [OggOpus.Encoder] instances, to what phones support comfortably. */
-    private val encoderSlots = java.util.concurrent.Semaphore(4)
+    /** Bounds concurrent MediaCodec Opus encoders to the phone's cores (the codec allows many more). */
+    private val encoderSlots = java.util.concurrent.Semaphore(
+        Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+    )
 
     /** [wav] is 16 kHz, 16-bit mono with a 44-byte header, as WavWriter makes it. Null on failure. */
     fun encode(wav: ByteArray, bitRate: Int = BIT_RATE): ByteArray? {
         if (Build.VERSION.SDK_INT < 29 || wav.size <= 44) return null
-        var encoder: Encoder? = null
         var held = false
         val out = ByteArrayOutputStream()
         return try {
             encoderSlots.acquire()
             held = true
-            encoder = Encoder(bitRate) { bytes, _ -> out.write(bytes) }
-            encoder.feed(wav, 44, wav.size - 44)
-            if (encoder.finish()) out.toByteArray() else null
+            // Async callbacks avoid polling the codec for each of its 50 packets a second (1.02 s
+            // instead of 1.6 s for 60 s on the emulator).
+            val encoder = AsyncEncoder(bitRate) { bytes, _ -> out.write(bytes) }
+            if (encoder.run(wav, 44, wav.size - 44)) out.toByteArray() else null
         } catch (e: Exception) {
             Log.w(TAG, "Couldn't compress the recording; sending WAV", e)
             null
         } finally {
-            encoder?.release()
             if (held) encoderSlots.release()
         }
     }
@@ -188,6 +192,103 @@ object OggOpus {
             /** Null on phones older than Android 10, which send WAV. */
             fun start(bitRate: Int = BIT_RATE, gate: SpeechGate? = null, pages: ((ByteArray, Boolean) -> Unit)? = null): Stream? =
                 if (Build.VERSION.SDK_INT >= 29) Stream(bitRate, gate, pages) else null
+        }
+    }
+
+    /**
+     * The same as [Encoder] for a whole buffer already in memory, using MediaCodec's async
+     * callbacks and a dedicated looper instead of polling. Fewer calls per packet and no busy
+     * waits while waiting for the last packets.
+     */
+    private class AsyncEncoder(bitRate: Int, out: (ByteArray, Boolean) -> Unit) {
+        private val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
+        private val pages = OggWriter.Pages(RATE, 1, out)
+        private var packets = 0
+        private var bytes = 0L
+        private var samples = 0L
+
+        init {
+            val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, RATE, 1)
+                .apply { setInteger(MediaFormat.KEY_BIT_RATE, bitRate) }
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        }
+
+        fun run(wav: ByteArray, from: Int, length: Int): Boolean {
+            val done = CountDownLatch(1)
+            val thread = HandlerThread("opus-encode").apply { start() }
+            val end = from + length
+            var offset = from
+            var eosQueued = false
+            var error: Throwable? = null
+            codec.setCallback(object : MediaCodec.Callback() {
+                override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
+                    try {
+                        if (eosQueued) return
+                        val buf = mc.getInputBuffer(index)!!
+                        buf.clear()
+                        if (offset >= end) {
+                            mc.queueInputBuffer(index, 0, 0, samples * 1_000_000L / RATE, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            eosQueued = true
+                            return
+                        }
+                        val n = minOf(buf.remaining(), end - offset)
+                        buf.put(wav, offset, n)
+                        mc.queueInputBuffer(index, 0, n, samples * 1_000_000L / RATE, 0)
+                        offset += n
+                        samples += n / 2
+                    } catch (t: Throwable) {
+                        error = t
+                        done.countDown()
+                    }
+                }
+
+                override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                    try {
+                        val buf = mc.getOutputBuffer(index)!!
+                        if (info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                            val p = ByteArray(info.size)
+                            buf.position(info.offset)
+                            buf.get(p)
+                            pages.add(p)
+                            packets++
+                            bytes += p.size
+                        }
+                        mc.releaseOutputBuffer(index, false)
+                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
+                            pages.finish()
+                            done.countDown()
+                        }
+                    } catch (t: Throwable) {
+                        error = t
+                        done.countDown()
+                    }
+                }
+
+                override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
+                    // csd-1 is the encoder's delay in nanoseconds (Android's Opus codec-specific data).
+                    format.getByteBuffer("csd-1")?.let { b ->
+                        if (b.remaining() >= 8) {
+                            val ns = b.duplicate().order(ByteOrder.LITTLE_ENDIAN).long
+                            if (ns in 1..1_000_000_000L) pages.preSkip = (ns * 48_000 / 1_000_000_000L).toInt()
+                        }
+                    }
+                }
+
+                override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
+                    error = e
+                    done.countDown()
+                }
+            }, Handler(thread.looper))
+            try {
+                codec.start()
+                done.await()
+                error?.let { throw IllegalStateException(it) }
+                return packets > 0 && bytes < samples
+            } finally {
+                try { codec.stop() } catch (_: Exception) {}
+                try { codec.release() } catch (_: Exception) {}
+                thread.quitSafely()
+            }
         }
     }
 
