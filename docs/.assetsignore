@@ -1,0 +1,5 @@
+# Never serve notes or Markdown from docs/ on nuchemweber.com (2026-12-16: untracked ROADMAP.md, TODO.md and
+# TRAINING.md were uploaded by a deploy). The site serves HTML, images and scripts only.
+*.md
+**/*.md
+.assetsignore
