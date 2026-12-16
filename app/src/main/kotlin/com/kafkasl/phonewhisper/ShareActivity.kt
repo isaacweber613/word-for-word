@@ -60,6 +60,9 @@ class ShareActivity : AppCompatActivity() {
     private var at = 0L
     /** The rest of the files go to the Yiddish model. Turns off if the PC is off. */
     @Volatile private var yiddish = false
+    /** The person answered a question (Yiddish or not) before transcribing started. */
+    private var answered = false
+    private var submitted: android.app.Dialog? = null
     private var model = ""
     /** Shown with the result, for example that the Yiddish model was off. */
     @Volatile private var notice: String? = null
@@ -86,9 +89,11 @@ class ShareActivity : AppCompatActivity() {
             show(AlertDialog.Builder(this)
                 .setMessage(if (files.size > 1) "Are these recordings in Yiddish?" else "Is this recording in Yiddish?")
                 .setPositiveButton("Yiddish") { _, _ ->
-                    if (YiddishServer.needsConsent(prefs())) askYiddishConsent() else begin(yiddish = true)
+                    if (YiddishServer.needsConsent(prefs())) askYiddishConsent() else begin(yiddish = true, answered = true)
                 }
-                .setNegativeButton("Not Yiddish") { _, _ -> begin(yiddish = false) })
+                .setNegativeButton("Not Yiddish") { _, _ -> begin(yiddish = false, answered = true) }
+                // Isaac (2026-12-15): a way out without transcribing, only on this question.
+                .setNeutralButton("Cancel") { _, _ -> finish() })
         } else {
             begin(yiddish = false)
         }
@@ -118,7 +123,7 @@ class ShareActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        ticker.removeCallbacks(tick)
+        ticker.removeCallbacksAndMessages(null)
         // The subscribe sheet acts when it's dismissed; closing the screen shouldn't trigger that.
         dialog?.setOnDismissListener(null)
         dialog?.dismiss()
@@ -142,14 +147,18 @@ class ShareActivity : AppCompatActivity() {
             .setMessage(YiddishServer.DISCLOSURE)
             .setPositiveButton("Agree") { _, _ ->
                 prefs().edit().putBoolean(YiddishServer.CONSENT, true).apply()
-                begin(yiddish = true)
+                begin(yiddish = true, answered = true)
             }
-            .setNegativeButton("No thanks") { _, _ -> begin(yiddish = false) })
+            .setNegativeButton("No thanks") { _, _ -> begin(yiddish = false, answered = true) })
     }
 
-    /** Android 13+ asks once for notifications, so the work can go on behind other apps. */
-    private fun begin(yiddish: Boolean) {
+    /**
+     * Android 13+ asks once for notifications, so the work can go on behind other apps. [answered]:
+     * started from a question, which then shows "Submitted" briefly instead of sliding away.
+     */
+    private fun begin(yiddish: Boolean, answered: Boolean = false) {
         this.yiddish = yiddish
+        this.answered = answered
         if (Build.VERSION.SDK_INT >= 33 && WhisperAccessibilityService.instance != null &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -163,7 +172,7 @@ class ShareActivity : AppCompatActivity() {
         startedAt = System.currentTimeMillis()
         startedUptime = SystemClock.elapsedRealtime()
         ticker.post(tick)
-        showProgress()
+        if (answered && canHide()) confirm() else showProgress()
         decodeNext()
     }
 
@@ -412,6 +421,8 @@ class ShareActivity : AppCompatActivity() {
         working = true
         if (progress != null) { refresh(); return }
         if (!box && canHide()) {
+            // "Submitted" fades out and goes behind on its own.
+            if (dialog != null && dialog === submitted) { refresh(); return }
             dialog?.dismiss()
             dialog = null
             refresh()
@@ -439,6 +450,33 @@ class ShareActivity : AppCompatActivity() {
         refresh()
     }
 
+    /**
+     * Isaac (2026-12-15): after he answers the Yiddish question the box shouldn't slide away. It
+     * says "Submitted", fades out after half a second, and then the empty screen goes behind.
+     */
+    private fun confirm() {
+        working = true
+        // Backing out of it hides it; the work goes on.
+        show(AlertDialog.Builder(this).setMessage("Submitted")) { dialog = null; moveTaskToBack(true) }
+        val shown = dialog ?: return
+        submitted = shown
+        ticker.postDelayed({
+            val view = shown.window?.decorView
+            if (dialog !== shown || view == null) return@postDelayed
+            // Behind only once the fade has finished, so nothing visible moves.
+            view.animate().alpha(0f)
+                .setDuration(resources.getInteger(android.R.integer.config_shortAnimTime).toLong())
+                .withEndAction {
+                    if (dialog !== shown || isFinishing || isDestroyed) return@withEndAction
+                    shown.window?.setWindowAnimations(0)
+                    shown.dismiss()
+                    dialog = null
+                    moveTaskToBack(true)
+                }
+        }, SUBMITTED_MS)
+        refresh()
+    }
+
     /** One dialog at a time. Backing out of a question closes the screen and drops the result. */
     private fun show(builder: AlertDialog.Builder, onCancel: () -> Unit = { finish() }) {
         dialog?.dismiss()
@@ -456,6 +494,7 @@ class ShareActivity : AppCompatActivity() {
     companion object {
         const val ACTION_STOP = "com.kafkasl.phonewhisper.STOP_SHARE"
         private const val TAG = "PhoneWhisper"
+        private const val SUBMITTED_MS = 500L
         private const val NO_WORDS = "No words came back from this file."
         private const val NOT_AUDIO = "Couldn't read the sound in this file."
     }
