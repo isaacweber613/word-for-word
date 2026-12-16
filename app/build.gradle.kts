@@ -19,8 +19,8 @@ android {
         applicationId = "com.isaacweber.wordforword"
         minSdk = 23
         targetSdk = 36
-        versionCode = 90
-        versionName = "0.9.53"
+        versionCode = 91
+        versionName = "0.9.54"
 
         ndk { abiFilters += "arm64-v8a" }
 
@@ -29,6 +29,10 @@ android {
     }
 
     buildFeatures { buildConfig = true }
+
+    // The app's own text is English only. Without this, Google's sign-in libraries (WebAccount.kt) brought their
+    // strings in about 100 languages: +219 KB of the +354 KB they added to the APK (0.9.53).
+    androidResources { localeFilters += listOf("en") }
 
     // Anonymous usage counts (Analytics.kt). A PostHog project key is public by design: it can
     // only send events, not read them. Empty turns analytics off.
