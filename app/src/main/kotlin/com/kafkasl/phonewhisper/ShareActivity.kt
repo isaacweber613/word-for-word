@@ -41,7 +41,8 @@ import kotlin.concurrent.thread
  * file is one request in flight, up to the phone's decoder/encoder slots) instead of one after
  * another, so a batch of voice notes finishes in a few seconds. The Yiddish PC model still gets
  * one file at a time. The screen goes behind the app he came from while it works, and
- * [ShareNotice] shows a timer counting up, how far along it is, and Stop. That needs notifications
+ * [ShareNotice] shows a timer counting up and how far along it is; tapping it opens the progress
+ * box, with Stop. That needs notifications
  * on and the accessibility service running (it keeps the app's process awake; a plain background
  * app can be frozen). Otherwise the progress box stays up, now with the timer.
  */
@@ -131,7 +132,6 @@ class ShareActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         when (intent.action) {
-            ACTION_STOP -> stop()
             // More files shared while these are going: they join the end of the list. Sharing brings
             // this screen forward; when the notification shows the progress it goes back behind
             // (Isaac, 2026-12-15: "It's supposed to be just a notification").
@@ -731,8 +731,7 @@ class ShareActivity : AppCompatActivity() {
     private fun prefs() = getSharedPreferences("phonewhisper", MODE_PRIVATE)
 
     companion object {
-        const val ACTION_STOP = "com.kafkasl.phonewhisper.STOP_SHARE"
-        private const val TAG = "PhoneWhisper"
+        const val TAG = "PhoneWhisper"
         private const val SUBMITTED_MS = 500L
         private const val DECODERS = 4
         private const val WORKERS = 4

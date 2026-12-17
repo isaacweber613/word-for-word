@@ -12,7 +12,8 @@ import androidx.core.app.NotificationManagerCompat
 /**
  * Isaac (2026-12-06): while shared files are transcribed he wants to use the phone and see how long
  * it has taken so far. [ShareActivity] goes behind the app he came from and this notification shows
- * a timer counting up, how far along it is, and Stop. Tapping it brings the progress back.
+ * a timer counting up and how far along it is. Tapping it opens the progress box, with Stop.
+ * Isaac (2026-12-16: "once again, why is there a stop button?"): no Stop button on the notification.
  */
 object ShareNotice {
     private const val WORKING = "share_working"
@@ -36,8 +37,7 @@ object ShareNotice {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setProgress(100, percent ?: 0, percent == null)
-            .setContentIntent(open(context, null))
-            .addAction(0, "Stop", open(context, ShareActivity.ACTION_STOP))
+            .setContentIntent(open(context))
             .build()
         post(context, PROGRESS_ID, n)
     }
@@ -51,7 +51,7 @@ object ShareNotice {
             .setContentTitle("Transcribing stopped")
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
-            .setContentIntent(open(context, null))
+            .setContentIntent(open(context))
             .setAutoCancel(true)
             .build()
         post(context, PROBLEM_ID, n)
@@ -88,10 +88,9 @@ object ShareNotice {
         m.cancel(PROBLEM_ID)
     }
 
-    private fun open(context: Context, action: String?): PendingIntent {
-        val intent = Intent(context, ShareActivity::class.java).setAction(action)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return PendingIntent.getActivity(context, if (action == null) 1 else 2, intent,
+    private fun open(context: Context): PendingIntent {
+        val intent = Intent(context, ShareActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return PendingIntent.getActivity(context, 1, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
 
