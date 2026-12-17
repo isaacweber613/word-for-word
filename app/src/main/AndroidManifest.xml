@@ -58,10 +58,11 @@
             android:parentActivityName=".MainActivity" />
 
         <!-- Share audio or video files to Word for Word to transcribe them (ShareActivity.kt). Its own
-             task, so it can go behind the app it was shared from while it works. Not excluded from
-             Recents: Android removes a hidden task that is, and the work with it (2026-12-06). -->
+             task, so it can go behind the app it was shared from while it works. Remove it only
+             when finished. Excluding it from Recents would also kill work in progress. -->
         <activity
             android:name=".ShareActivity"
+            android:autoRemoveFromRecents="true"
             android:exported="true"
             android:theme="@style/Theme.PhoneWhisper.Share"
             android:launchMode="singleTask"

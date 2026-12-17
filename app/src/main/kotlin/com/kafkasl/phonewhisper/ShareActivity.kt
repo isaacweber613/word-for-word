@@ -136,7 +136,7 @@ class ShareActivity : AppCompatActivity() {
             // this screen forward; when the notification shows the progress it goes back behind
             // (Isaac, 2026-12-15: "It's supposed to be just a notification").
             Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> {
-                val added = shared(intent).orEmpty()
+                val added = shared(intent) ?: return
                 files += added
                 if (startedAt > 0 && !stopping) {
                     for (uri in added) tasks += Task(tasks.size, uri)
@@ -176,11 +176,16 @@ class ShareActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private fun shared(intent: Intent?): List<Uri>? = when (intent?.action) {
-        Intent.ACTION_SEND -> listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
-        Intent.ACTION_SEND_MULTIPLE ->
-            IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty().filterNotNull()
-        else -> null
+    private fun shared(intent: Intent?): List<Uri>? {
+        // Recents can replay the original SEND, including its files, even with no saved state.
+        // Ignore that launch both on creation and when a batch is already running.
+        if (intent == null || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return null
+        return when (intent.action) {
+            Intent.ACTION_SEND -> listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
+            Intent.ACTION_SEND_MULTIPLE ->
+                IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty().filterNotNull()
+            else -> null
+        }
     }
 
     /** Play build only (see [YiddishServer.needsConsent]). "No thanks" still transcribes, with the normal model. */

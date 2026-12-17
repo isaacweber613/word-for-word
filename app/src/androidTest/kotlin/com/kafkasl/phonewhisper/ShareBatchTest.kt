@@ -100,6 +100,11 @@ class ShareBatchTest {
             scenario = ActivityScenario.launch<ShareActivity>(intent)
             val allTogether = arrived.await(5, TimeUnit.SECONDS)
             if (!allTogether) failed.set(true)
+            // Restoring the original share while all requests are in flight must not append
+            // the 13 files a second time or cancel the batch.
+            scenario.onActivity {
+                test.callActivityOnNewIntent(it, Intent(intent).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY))
+            }
             release.countDown()
             assertTrue("all 13 files should reach the model together, not one by one", allTogether)
             val deadline = System.currentTimeMillis() + 10_000
