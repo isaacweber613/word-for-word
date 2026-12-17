@@ -73,8 +73,7 @@ class AfterStopSpeedTest {
             CloudTranscription.uploadWhileRecording = false
             TranscriberClient.serverTakesOgg = false
             CloudTranscription.trimPauses = false
-            CloudTranscription.warm(context)
-            val take = CloudTranscription.begin(context)
+            val take = CloudTranscription.begin(context, CloudTranscription.warm(context))
             val pcm = record(take::write)
             coldMs = ms { take.stream!!.finish() }
             // finish() again returns the same file at once, so this times only the rest of the path.
@@ -216,8 +215,7 @@ class AfterStopSpeedTest {
      */
     @Test fun stopToUploadStartTakesUnder50ms() {
         // Recording starts: compress while recording and open the connection (startRecording).
-        CloudTranscription.warm(context)
-        val take = CloudTranscription.begin(context)
+        val take = CloudTranscription.begin(context, CloudTranscription.warm(context))
         val pcm = record(take::write)
         val stopToSentMs = dictate(take, pcm)
         report("Warm stop to upload started: %.1f ms".format(stopToSentMs))

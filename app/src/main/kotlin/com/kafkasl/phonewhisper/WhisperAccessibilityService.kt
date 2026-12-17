@@ -1023,8 +1023,8 @@ class WhisperAccessibilityService : AccessibilityService() {
         piecesSent = 0; piecesTyped = 0; pieceAnswers.clear(); liveStopped = false; lastPiece = null
         // Cloud takes open the upload connection now, then trim, compress and upload while
         // recording, so the text comes back sooner after the stop. Yiddish takes go to the PC as WAV.
-        if (!yiddish && el == null) CloudTranscription.warm(this)
-        val cloud = if (yiddish || split != null || el != null) null else CloudTranscription.begin(this)
+        val warm = if (!yiddish && el == null) CloudTranscription.warm(this) else null
+        val cloud = if (yiddish || split != null || el != null) null else CloudTranscription.begin(this, warm)
         dictation = cloud
         Analytics.track("recording_started", mapOf("via" to via, "live" to (split != null || el != null),
             "engine" to if (el != null) "elevenlabs" else "openrouter"))

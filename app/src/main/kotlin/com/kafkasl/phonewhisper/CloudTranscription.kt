@@ -41,10 +41,11 @@ object CloudTranscription {
      * speaking, so the upload doesn't spend about a second on it after they stop (Isaac's
      * 2026-11-19 upload: 967 ms connecting before the first byte went out).
      */
-    fun warm(context: Context) {
-        if (ready(context)) TranscriberClient.warm(viaServer = FreeMinutes.inUse(context))
+    fun warm(context: Context): UploadTiming? {
+        val probe = if (ready(context)) TranscriberClient.warm(viaServer = FreeMinutes.inUse(context)) else null
         // A phone with no device token yet gets one while the person speaks.
         FreeMinutes.registerSoon(context)
+        return probe
     }
 
     /** Where a recording goes and with which settings, from the app's settings now. */
@@ -78,7 +79,7 @@ object CloudTranscription {
      * The settings are read when the take starts. [write] each piece from the microphone; then
      * [send] it, or [cancel] it.
      */
-    class Take internal constructor(context: Context) {
+    class Take internal constructor(context: Context, private val warm: UploadTiming?) {
         private val app = context.applicationContext
         internal val target: TranscriberClient.Target
         internal val stream: OggOpus.Stream?
@@ -124,7 +125,7 @@ object CloudTranscription {
         private fun page(bytes: ByteArray, last: Boolean) {
             synchronized(this) {
                 if (canceled || (last && upload == null)) return // A single page can use a known content length.
-                (upload ?: TranscriberClient.Upload(target).also { upload = it }).write(bytes, last)
+                (upload ?: TranscriberClient.Upload(target, warm).also { upload = it }).write(bytes, last)
             }
         }
 
@@ -139,7 +140,7 @@ object CloudTranscription {
     }
 
     /** Starts a dictation take (see [Take]). */
-    fun begin(context: Context) = Take(context)
+    fun begin(context: Context, warm: UploadTiming? = null) = Take(context, warm)
 
     /**
      * Transcribes a recording made with [take] (null for one made without, like after the Yiddish
