@@ -57,7 +57,8 @@ class ShareRecentsTest {
                 scenario.onActivity { id = it.taskId; it.finish() }
                 scenario.moveToState(Lifecycle.State.DESTROYED)
             }
-            assertFalse(manager.appTasks.any { it.taskInfo.persistentId == id })
+            // Android can finish removing a task between listing it and asking for its info.
+            assertFalse(manager.appTasks.any { it.taskInfo?.persistentId == id })
         }
     }
 }
