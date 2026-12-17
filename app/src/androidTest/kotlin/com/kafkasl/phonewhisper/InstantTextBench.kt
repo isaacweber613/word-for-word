@@ -75,7 +75,8 @@ class InstantTextBench {
         val piece = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         // startRecording
         val out = ByteArrayOutputStream()
-        val take = CloudTranscription.begin(context, CloudTranscription.warm(context))
+        CloudTranscription.warm(context)
+        val take = CloudTranscription.begin(context)
         // The microphone thread, at the microphone's pace.
         val start = System.nanoTime()
         var at = 0

@@ -139,17 +139,16 @@ object TranscriberClient {
     internal var serverUrl = BuildConfig.SERVICE_URL + "/v1/transcriptions"
     internal var openRouterUrl = "https://openrouter.ai/api/v1/audio/transcriptions"
 
-    // Up to 32 requests in flight at once: a shared batch sends all its files together
-    // (ShareActivity), not five at a time. OkHttp's default per-host limit is 5.
-    internal val client = OkHttpClient.Builder()
-        .dispatcher(okhttp3.Dispatcher().apply {
-            maxRequests = 64
-            maxRequestsPerHost = 32
-        })
-        .fastFallback(true)
-        .connectTimeout(15, TimeUnit.SECONDS)
+    // Use OkHttp's standard pool, timeouts and connection recovery for warm-up and
+    // the initial streamed upload. The server recognizes a retry by recording ID.
+    internal val client = OkHttpClient()
+
+    // The Worker can spend 55 s trying models. Allow the full response on the final
+    // upload, shared files and direct API calls (no server-side billing deduplication).
+    // Keep shared batches parallel without queueing microphone requests behind them.
+    internal val fullResponseClient = client.newBuilder()
+        .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = 32 })
         .readTimeout(70, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
     fun parseResponse(json: String): Result = try {
@@ -219,7 +218,7 @@ object TranscriberClient {
      * the recording is (see CloudTranscription.warm). The answer, often 404, is ignored, except
      * that Word for Word's server says there whether it takes raw Ogg ([serverTakesOgg]).
      */
-    fun warm(viaServer: Boolean): UploadTiming {
+    fun warm(viaServer: Boolean) {
         val url = if (viaServer) serverUrl else openRouterUrl
         val timing = UploadTiming(if (viaServer) "server" else "openrouter", "", "head")
         val probe = client.newBuilder().eventListener(timing).build()
@@ -230,16 +229,6 @@ object TranscriberClient {
                 response.close()
             }
         })
-        return timing
-    }
-
-    // HTTP/2 can put the audio on the same stalled socket as the HEAD. If an old
-    // connection still hasn't answered when the first audio page is ready, start
-    // the upload on its own connection. No timer, second POST or shared pool eviction.
-    internal fun uploadClient(base: OkHttpClient, warm: UploadTiming?): OkHttpClient {
-        if (warm?.waitingOnReusedHttp2 != true) return base
-        // No idle connections. OkHttp still requires a positive keep-alive duration.
-        return base.newBuilder().connectionPool(ConnectionPool(0, 1, TimeUnit.NANOSECONDS)).build()
     }
 
     /**
@@ -301,7 +290,7 @@ object TranscriberClient {
         } else {
             builder.post(buildBody(audio, t.model, t.verbatim, t.language, format).toRequestBody("application/json".toMediaType())).build()
         }
-        send(t, timedCall(request, t.timing(format)), false, rawSent, callback) { retry ->
+        send(t, fullResponseClient.timedCall(request, t.timing(format)), false, rawSent, callback) { retry ->
             transcribe(retry, audio, format, callback)
         }
     }
@@ -312,7 +301,7 @@ object TranscriberClient {
      * they stop only the last page is left to send. [write] the pages in order, then [finish] with
      * the whole file (kept for a second try), or [cancel].
      */
-    class Upload internal constructor(t: Target, warm: UploadTiming?) {
+    class Upload internal constructor(t: Target) {
         private val timing = t.timing("ogg", streamed = true)
         private val body: StreamBody
         private val call: Call
@@ -330,7 +319,8 @@ object TranscriberClient {
                 val (before, after) = bodyAround(t, "ogg")
                 StreamBody("application/json".toMediaType(), before, after, base64 = true)
             }
-            call = timedCall(builder.post(body).build(), timing, uploadClient(client, warm))
+            val http = if (t.viaServer) client else fullResponseClient
+            call = http.timedCall(builder.post(body).build(), timing)
             send(t, call, true, rawSent, ::answered) { retry ->
                 // The model refused the language: the whole file again, letting it guess.
                 val again = full
@@ -366,8 +356,8 @@ object TranscriberClient {
     private fun Target.timing(format: String, streamed: Boolean = false) =
         UploadTiming(if (viaServer) "server" else "openrouter", model, format, streamed)
 
-    private fun timedCall(request: Request, timing: UploadTiming, http: OkHttpClient = client) =
-        http.newBuilder().eventListener(timing).build().newCall(request)
+    private fun OkHttpClient.timedCall(request: Request, timing: UploadTiming) =
+        newBuilder().eventListener(timing).build().newCall(request)
 
     /** Answers that mean raw Ogg isn't taken (a server from before it, or a proxy in front): the whole file goes again as JSON. */
     private val RAW_REJECTED = setOf(405, 415, 501)
@@ -394,7 +384,10 @@ object TranscriberClient {
                 callback(Result(null, if (t.viaServer) serverNetworkError(e) else networkError(e),
                     retry = if (streamed) Retry.BUFFERED_OGG else Retry.NONE))
             override fun onResponse(call: Call, response: Response) {
-                val body = response.body?.string() ?: ""
+                // Once headers arrive, OkHttp delivers body read errors here, not to onFailure.
+                val body = try { response.use { it.body.string() } } catch (e: IOException) {
+                    return onFailure(call, e)
+                }
                 val notJson = body.contains("isn't valid JSON")
                 if (languageSent && (response.code == 400 || response.code == 422) &&
                     !body.contains("does not exist") && !notJson) {

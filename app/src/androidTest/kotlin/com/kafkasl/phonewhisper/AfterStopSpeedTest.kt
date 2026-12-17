@@ -73,7 +73,8 @@ class AfterStopSpeedTest {
             CloudTranscription.uploadWhileRecording = false
             TranscriberClient.serverTakesOgg = false
             CloudTranscription.trimPauses = false
-            val take = CloudTranscription.begin(context, CloudTranscription.warm(context))
+            CloudTranscription.warm(context)
+            val take = CloudTranscription.begin(context)
             val pcm = record(take::write)
             coldMs = ms { take.stream!!.finish() }
             // finish() again returns the same file at once, so this times only the rest of the path.
@@ -215,7 +216,8 @@ class AfterStopSpeedTest {
      */
     @Test fun stopToUploadStartTakesUnder50ms() {
         // Recording starts: compress while recording and open the connection (startRecording).
-        val take = CloudTranscription.begin(context, CloudTranscription.warm(context))
+        CloudTranscription.warm(context)
+        val take = CloudTranscription.begin(context)
         val pcm = record(take::write)
         val stopToSentMs = dictate(take, pcm)
         report("Warm stop to upload started: %.1f ms".format(stopToSentMs))
@@ -237,6 +239,35 @@ class AfterStopSpeedTest {
                 JSONObject(String(server.postBody!!)).getJSONObject("input_audio").getString("data"), Base64.DEFAULT)
             assertTrue(ogg.contentEquals(received))
         } finally {
+            CloudTranscription.uploadWhileRecording = false
+            TranscriberClient.serverTakesOgg = false
+        }
+    }
+
+    @Test fun stalledStreamRetriesIntactWithTheSameRecordingId() {
+        org.junit.Assume.assumeTrue(FreeMinutes.available)
+        CloudTranscription.uploadWhileRecording = true
+        TranscriberClient.serverTakesOgg = true
+        server.stallNext = true
+        try {
+            val pcm = clip.copyOf(32000)
+            val take = CloudTranscription.begin(context)
+            take.write(pcm, pcm.size)
+            val ogg = take.finishUpload()!!
+            val done = CountDownLatch(1)
+            var answer: String? = null
+            val start = System.nanoTime()
+            CloudTranscription.send(context, pcm, take) { answer = it.text; done.countDown() }
+            assertTrue("stalled upload did not recover", done.await(30, TimeUnit.SECONDS))
+            report("Stalled stream to recovered text: %.1f ms".format((System.nanoTime() - start) / 1e6))
+            assertEquals("Hi Sarah.", answer)
+            assertNotNull(server.stalledId)
+            assertEquals(take.target.recordingId, server.stalledId)
+            assertEquals(server.stalledId, server.lastId)
+            assertTrue(ogg.contentEquals(server.stalledBody))
+            assertTrue(ogg.contentEquals(server.postBody))
+        } finally {
+            server.stallNext = false
             CloudTranscription.uploadWhileRecording = false
             TranscriberClient.serverTakesOgg = false
         }
@@ -265,6 +296,10 @@ class AfterStopSpeedTest {
         @Volatile var postReceived = 0L
         @Volatile var postBody: ByteArray? = null
         @Volatile var raw = false
+        @Volatile var stallNext = false
+        @Volatile var stalledBody: ByteArray? = null
+        @Volatile var stalledId: String? = null
+        @Volatile var lastId: String? = null
 
         init {
             thread(isDaemon = true) {
@@ -295,6 +330,15 @@ class AfterStopSpeedTest {
                         }
                     }.readByteArray()
                     postReceived = System.nanoTime()
+                    lastId = headers["x-recording-id"]
+                    if (stallNext) {
+                        stallNext = false
+                        stalledId = lastId
+                        stalledBody = postBody
+                        // Never send headers. Wait for OkHttp to time out and close this socket.
+                        input.exhausted()
+                        return
+                    }
                     val json = """{"text":"Hi Sarah."}"""
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${json.length}\r\n\r\n$json"
                 } else "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
