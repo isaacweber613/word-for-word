@@ -218,7 +218,7 @@ object TranscriberClient {
      * the recording is (see CloudTranscription.warm). The answer, often 404, is ignored, except
      * that Word for Word's server says there whether it takes raw Ogg ([serverTakesOgg]).
      */
-    fun warm(viaServer: Boolean) {
+    fun warm(viaServer: Boolean): UploadTiming {
         val url = if (viaServer) serverUrl else openRouterUrl
         val timing = UploadTiming(if (viaServer) "server" else "openrouter", "", "head")
         val probe = client.newBuilder().eventListener(timing).build()
@@ -229,6 +229,16 @@ object TranscriberClient {
                 response.close()
             }
         })
+        return timing
+    }
+
+    // HTTP/2 can put the audio on the same stalled socket as the HEAD. Choose once
+    // when the first page is ready, without waiting or sending a second upload.
+    internal fun uploadClient(base: OkHttpClient, warm: UploadTiming?): OkHttpClient {
+        if (warm?.waitingOnReusedHttp2 != true) return base
+        // Keep all client settings. This pool retains no idle sockets, but OkHttp
+        // still requires a positive keep-alive duration.
+        return base.newBuilder().connectionPool(ConnectionPool(0, 1, TimeUnit.NANOSECONDS)).build()
     }
 
     /**
@@ -301,7 +311,7 @@ object TranscriberClient {
      * they stop only the last page is left to send. [write] the pages in order, then [finish] with
      * the whole file (kept for a second try), or [cancel].
      */
-    class Upload internal constructor(t: Target) {
+    class Upload internal constructor(t: Target, warm: UploadTiming?) {
         private val timing = t.timing("ogg", streamed = true)
         private val body: StreamBody
         private val call: Call
@@ -320,7 +330,7 @@ object TranscriberClient {
                 StreamBody("application/json".toMediaType(), before, after, base64 = true)
             }
             val http = if (t.viaServer) client else fullResponseClient
-            call = http.timedCall(builder.post(body).build(), timing)
+            call = uploadClient(http, warm).timedCall(builder.post(body).build(), timing)
             send(t, call, true, rawSent, ::answered) { retry ->
                 // The model refused the language: the whole file again, letting it guess.
                 val again = full

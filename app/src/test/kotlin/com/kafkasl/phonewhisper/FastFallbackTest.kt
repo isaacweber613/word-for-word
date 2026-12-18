@@ -1,12 +1,16 @@
 package com.kafkasl.phonewhisper
 
-import mockwebserver3.MockWebServer
+import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import mockwebserver3.RecordedRequest
 import okhttp3.Dns
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -33,6 +37,62 @@ class FastFallbackTest {
         assertEquals(defaults.retryOnConnectionFailure, stream.retryOnConnectionFailure)
         assertSame(stream.connectionPool, final.connectionPool)
         assertEquals(70_000, final.readTimeoutMillis)
+    }
+
+    @Test fun `an unanswered warm-up on an old HTTP2 connection cannot hold the audio behind it`() {
+        val pending = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val h2 = listOf(Protocol.H2_PRIOR_KNOWLEDGE)
+        val server = MockWebServer()
+        server.protocols = h2
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method == "HEAD") {
+                    pending.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                }
+                return MockResponse.Builder().code(204).build()
+            }
+        }
+        server.start()
+        val base = TranscriberClient.client.newBuilder().protocols(h2).proxy(Proxy.NO_PROXY)
+            .callTimeout(5, TimeUnit.SECONDS).build()
+        val request = Request.Builder().url(server.url("/audio")).build()
+        val warm = UploadTiming("server", "", "head")
+        try {
+            base.newCall(request).execute().close()
+            val previous = server.takeRequest()
+            val probe = base.newBuilder().eventListener(warm).build()
+            val head = java.util.concurrent.FutureTask {
+                probe.newCall(request.newBuilder().head().build()).execute().close()
+            }
+            Thread(head).start()
+            assertTrue(pending.await(5, TimeUnit.SECONDS))
+            val check = server.takeRequest()
+            assertEquals(previous.connectionIndex, check.connectionIndex)
+            assertTrue(warm.waitingOnReusedHttp2)
+            val post = request.newBuilder().post("audio".toRequestBody()).build()
+            val fresh = TranscriberClient.uploadClient(base, warm)
+            assertEquals(base.readTimeoutMillis, fresh.readTimeoutMillis)
+            assertEquals(base.writeTimeoutMillis, fresh.writeTimeoutMillis)
+            assertEquals(base.connectTimeoutMillis, fresh.connectTimeoutMillis)
+            assertSame(base.dispatcher, fresh.dispatcher)
+            fresh.newCall(post).execute().close()
+            val upload = server.takeRequest()
+            assertNotEquals(check.connectionIndex, upload.connectionIndex)
+            assertEquals("audio", upload.body?.utf8())
+            assertEquals(3, server.requestCount)
+            release.countDown()
+            head.get(5, TimeUnit.SECONDS)
+            assertSame(base, TranscriberClient.uploadClient(base, warm))
+            assertSame(base, TranscriberClient.uploadClient(base, null))
+            // A successful probe still lets the next upload use the existing socket.
+            TranscriberClient.uploadClient(base, warm).newCall(post).execute().close()
+            assertEquals(check.connectionIndex, server.takeRequest().connectionIndex)
+        } finally {
+            release.countDown()
+            server.close()
+        }
     }
 
     @Test fun `a stalled first address is cancelled and only the winning route uploads audio`() {

@@ -1,6 +1,7 @@
 package com.kafkasl.phonewhisper
 
 import okhttp3.Call
+import okhttp3.Connection
 import okhttp3.EventListener
 import okhttp3.Handshake
 import okhttp3.Response
@@ -32,6 +33,8 @@ class UploadTiming(private val via: String, private val model: String, private v
     private var bytes = 0L
     private var firstByte = 0L
     private var reused = true
+    @Volatile internal var waitingOnReusedHttp2 = false
+        private set
     private var sends = 0
     private fun ms(from: Long, to: Long = now()) = if (from == 0L) -1L else (to - from) / 1_000_000
 
@@ -49,10 +52,15 @@ class UploadTiming(private val via: String, private val model: String, private v
     override fun secureConnectEnd(call: Call, handshake: Handshake?) { tlsMs = ms(tlsStart) }
     override fun connectEnd(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?) { connectMs = ms(connectStart) }
     @Synchronized override fun connectFailed(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?, ioe: IOException) { connectFailures++ }
+    override fun connectionAcquired(call: Call, connection: Connection) {
+        waitingOnReusedHttp2 = format == "head" && reused &&
+            (connection.protocol() == Protocol.HTTP_2 || connection.protocol() == Protocol.H2_PRIOR_KNOWLEDGE)
+    }
     override fun requestHeadersStart(call: Call) { sends++; if (sendStart == 0L) sendStart = now() }
     override fun requestBodyEnd(call: Call, byteCount: Long) { sendEnd = now(); bytes = byteCount }
     override fun responseHeadersStart(call: Call) { if (firstByte == 0L) { firstByte = now(); firstByteWall = System.currentTimeMillis() } }
     override fun responseHeadersEnd(call: Call, response: Response) {
+        waitingOnReusedHttp2 = false
         if (via != "server") return
         fun value(name: String) = response.header("X-$name")?.toLongOrNull() ?: -1L
         val entered = value("Worker-At")
@@ -73,6 +81,7 @@ class UploadTiming(private val via: String, private val model: String, private v
     override fun callFailed(call: Call, ioe: IOException) = report(ioe)
 
     @Synchronized private fun report(error: IOException?) {
+        waitingOnReusedHttp2 = false
         Analytics.track(if (format == "head") "warm_timing" else "upload_timing", mapOf(
             "via" to via, "model" to model, "format" to format, "streamed" to streamed,
             "total_ms" to ms(start),
