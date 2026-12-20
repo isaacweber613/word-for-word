@@ -12,7 +12,7 @@
 | **Cloudflare Dashboard** | Workers (`word-for-word`, `word-for-word-site`, external `yiddishtry`), D1 database (`word-for-word`), DNS/routes for `nuchemweber.com` | `https://dash.cloudflare.com` | Worker deployments, secrets, logs/observability, D1 SQL console, `nuchemweber.com/.well-known/assetlinks.json` and `nuchemweber.com/wordforword*` routes. |
 | **OpenRouter** | Speech-to-text API provider for proxied users | `https://openrouter.ai` | API keys (`OPENROUTER_KEY` with monthly spending cap, optional `OPENROUTER_PAID_KEY`), spend & model availability. |
 | **PostHog (US Cloud)** | Anonymous usage telemetry & upload timing analytics | `https://us.posthog.com` | Events: `recording_started`, `transcribed`, `transcription_failed`, `live_failed`, `text_inserted`, `upload_timing`, `device_check`, `analytics_turned_off`. |
-| **Yiddish Admin Dashboard (External)** | Manages Word for Word D1 `models`, `grants` (Access links), and `failed_checks` | `https://yiddishvoicetotext.com` (Admin → Models / Access / Failed checks) | Writes directly to the shared `word-for-word` D1 database. |
+| **Yiddish Website & Admin (External)** | Manages Word for Word D1 `models`, `grants` (Access links), and `failed_checks`; hosts optional Yiddish text history sync | `https://yiddishvoicetotext.com` (Admin → Models / Access / Failed checks; `/account` for deletion) | Writes directly to the shared `word-for-word` D1 database; receives opt-in Credential Manager Google Sign-In (`/api/app/google`, `/api/app/texts`, `/api/app/sign-out`). |
 | **Google Groups** | Closed-testing opt-in group linked to Play Console | `https://groups.google.com/g/word-for-word-testers` | Early-access tester membership (14-day closed test completed; Play production access application submitted 2026-12-07). |
 
 ## 2. Environment Variables, Secrets & Config Inventory
@@ -39,7 +39,7 @@
 | `~/.android/debug.keystore` | Required for GitHub releases | Local machine (`~/.android/`; encrypted backup in private secrets repo) | Signs `WordForWord.apk` and `WordForWordSelfUpdate.apk` via `scripts/release.sh` (standard Android debug key so existing sideloaded installs upgrade cleanly). |
 | `JAVA_HOME` | Required | Shell env (or `.dev/jdk-17*`) | JDK 17 required by Gradle and AGP 8.11.1. |
 | `ANDROID_HOME` | Required | Shell env (`$LOCALAPPDATA/Android/Sdk` fallback) | Android SDK (`compileSdk 36`, `build-tools`, `platform-tools`, `emulator`). |
-| `WFW_AVD` | Optional | Shell env | Emulator AVD name used by `scripts/release.sh` for `AfterStopSpeedTest`. |
+| `WFW_AVD` | Optional | Shell env | Emulator AVD name used by `scripts/release.sh` for `AfterStopSpeedTest` (defaults to `wfw_instant_bench_api37`). |
 | `ELEVENLABS_KEY_FILE` | Optional (test only) | Shell env | Path to a local file containing an ElevenLabs API key; enables the opt-in live `ElevenLabsLiveTest` JVM test. |
 | `-PserviceUrl=<url>` | Optional (test only) | Gradle CLI property | Overrides `BuildConfig.SERVICE_URL` in `play` flavor for local (`http://localhost:8787`) or Wrangler preview testing. **Never pass on release builds.** |
 | `POSTHOG_KEY` / `POSTHOG_HOST` | Configured | `app/build.gradle.kts` | Public write-only PostHog project key (`phc_*`, cannot read data). Set empty to disable analytics in custom forks. |
@@ -146,6 +146,7 @@ npm test
   ```bash
   cd site && ../server/node_modules/.bin/wrangler deploy
   ```
+  `docs/.assetsignore` excludes `*.md` and `**/*.md` so Markdown docs in `docs/` are never served publicly on `nuchemweber.com`.
 
 ## 5. Rollback & Troubleshooting
 
@@ -167,3 +168,4 @@ npm test
 | `privacy.yml` GitHub Pages deploy fails | Stale Pages action version (previously fixed by upgrading to `v5`). | Ensure `configure-pages`, `upload-pages-artifact`, and `deploy-pages` stay on `v5+`. |
 | Live transcription toggle fails to enable (`"The download was damaged"` or `"Download failed"`) | `models/silero-vad-v6.bin` was moved/modified on `main` without updating `SileroVad.kt`'s `SHA256`, or phone is offline. | Verify `models/silero-vad-v6.bin` exists on `main` and matches `SileroVad.SHA256`. |
 | ElevenLabs Live stops mid-take (`auth_error`, `quota_exceeded`, `unaccepted_terms`) | User's own ElevenLabs key is invalid, lacks STT permission, is out of credits, or needs terms acceptance at `elevenlabs.io`. | Unfinished audio is saved in History automatically; user updates their key/account under Transcription settings → **ElevenLabs API Key**. |
+| Credential Manager Google Sign-In fails (`WebAccount`) on a new build/key | APK/AAB signing certificate SHA-1 lacks a matching Android OAuth client in the website's Google Cloud project, or `googleid` was bumped past `1.2.0` on Android 6. | Register an Android OAuth client for the new signing key SHA-1 in the website's Google Cloud project; keep `googleid:1.2.0` for `minSdk 23`. |

@@ -9,7 +9,7 @@ flowchart TD
     subgraph Phone["Android Device (Android 6+, minSdk 23, arm64-v8a)"]
         App["Word for Word App\nMainActivity (paged settings) / HistoryActivity / ShareActivity / SubscribeActivity"]
         Svc["WhisperAccessibilityService\nFloating Mic + Cancel X + Key Shortcut + AudioRecord\nOggOpus.Stream / SileroVad + PauseSplitter / ElevenLabsLive"]
-        Local["Private App Storage\nSharedPreferences + filesDir/history.json + filesDir/audio/ + silero-vad-v6.bin"]
+        Local["Private App Storage\nSharedPreferences (+ web_account) + filesDir/history.json\nfilesDir/voices.json + web_account_queue.json + audio/ + silero-vad-v6.bin"]
         App <--> Local
         Svc <--> Local
     end
@@ -37,7 +37,7 @@ flowchart TD
         GooglePlay["Google Play APIs\nPlay Integrity + Android Publisher v3"]
         PostHog["PostHog Analytics\nAnonymous counts only"]
         YiddishHost["Yiddish Model Backends\nDeveloper PC + Modal cloud fallback"]
-        AdminSite["Admin Dashboard (External)\nyiddishvoicetotext.com\nReads/writes D1 models, grants, failed_checks"]
+        AdminSite["Website & Admin (External)\nyiddishvoicetotext.com\nReads/writes D1 models, grants, failed_checks;\noptional Yiddish text history sync"]
         GitHub["GitHub Releases, Raw Models & Pages\nAPKs + silero-vad-v6.bin + privacy policy"]
     end
 
@@ -47,6 +47,7 @@ flowchart TD
     App -->|"Usage / Purchases / Register\nHTTPS /v1/*"| ApiWorker
     Svc -->|"Yiddish hold / shortcut (WAV)\nHTTPS /api/transcribe & /api/warm"| YiddishWorker
     App -->|"Shared Yiddish file\nHTTPS /api/job & /api/job/status"| YiddishWorker
+    App -->|"Optional Google Sign-In\nYiddish text history sync"| AdminSite
     App -->|"Update check & on-demand Silero VAD weights"| GitHub
     Phone -->|"Optional anonymous telemetry"| PostHog
 
@@ -58,7 +59,7 @@ flowchart TD
 
 ## 2. Core Dictation, Hold & Text Insertion Flow
 
-This sequence shows the critical path for a standard cloud dictation through Word for Word's server (the Play build with no user API key, or any build using an access link). `CloudTranscription.Take` trims long (>1 s) quiet stretches with Silero VAD (`SpeechGate`), compresses via `OggOpus.Stream`, and streams the upload *while recording* starting with the first Ogg page (raw `audio/ogg` + `X-Options` when `HEAD /v1/transcriptions` advertises `X-Accepts-Audio: ogg`, else chunked base64 JSON; OkHttp `fastFallback` races alternate TCP routes without duplicating audio), so only the final page remains at stop. Each recording sends a UUID `X-Recording-Id` so retries hold and count once. On the Worker, token verification overlaps D1 plan loading, holds reserve in one D1 round trip, OpenRouter attempts enforce per-model deadlines so a slow primary falls through to backups, and responses emit stage timing headers (`X-Worker-*`, `X-OpenRouter-*`). A side cancel `✕` overlay lets the user discard standard takes mid-recording (feedback pill shows 0.5 s).
+This sequence shows the critical path for a standard cloud dictation through Word for Word's server (the Play build with no user API key, or any build using an access link). `CloudTranscription.warm()` fires a `HEAD /v1/transcriptions` probe and returns its `UploadTiming` to `CloudTranscription.begin(context, warm)`. `CloudTranscription.Take` trims long (>1 s) quiet stretches with Silero VAD (`SpeechGate`), compresses via `OggOpus.Stream`, and streams the upload *while recording* starting with the first Ogg page (raw `audio/ogg` + `X-Options` when `HEAD /v1/transcriptions` advertises `X-Accepts-Audio: ogg`, else chunked base64 JSON). Streamed server uploads use OkHttp's default client (`TranscriberClient.client`: standard pool, timeouts, and connection recovery); if the `HEAD` warm-up is still waiting for headers on a reused HTTP/2 socket when the first page is ready (`UploadTiming.waitingOnReusedHttp2`), `TranscriberClient.uploadClient()` bypasses it with a fresh non-retaining connection pool so audio cannot stall behind an unresponsive reused socket. Buffered/final uploads, shared batches, and direct own-key calls share the same connection pool via `TranscriberClient.fullResponseClient` (`readTimeout = 70 s`, `maxRequestsPerHost = 32`). Each recording sends a UUID `X-Recording-Id` so stalled streamed uploads (including post-header response-body `IOException`s) and 411/stale raw-Ogg retries hold and count once. On the Worker, token verification overlaps D1 plan loading, holds reserve in one D1 round trip, OpenRouter attempts enforce per-model deadlines so a slow primary falls through to backups, and responses emit stage timing headers (`X-Worker-*`, `X-OpenRouter-*`). A side cancel `✕` overlay lets the user discard standard takes mid-recording (feedback pill shows 0.5 s).
 
 ```mermaid
 sequenceDiagram
@@ -72,16 +73,16 @@ sequenceDiagram
 
     User->>Svc: Tap floating mic (or physical shortcut)
     Svc->>Svc: Start AudioRecord (16 kHz, 16-bit mono PCM)
-    Svc->>Client: CloudTranscription.warm() -> HEAD /v1/transcriptions (reads X-Accepts-Audio: ogg)
-    Svc->>Enc: CloudTranscription.Take starts SpeechGate + OggOpus.Stream (Android 10+)
+    Svc->>Client: CloudTranscription.warm() -> HEAD /v1/transcriptions (reads X-Accepts-Audio: ogg; tracks reused H2)
+    Svc->>Enc: CloudTranscription.Take(warm) starts SpeechGate + OggOpus.Stream (Android 10+)
     loop While speaking
         Svc->>Enc: Feed PCM -> trim >1s pauses (800ms pad) -> Opus pages (5s bounded queue)
-        Enc->>Client: Stream Ogg pages live via chunked POST /v1/transcriptions (X-Recording-Id, X-Options)
+        Enc->>Client: Stream Ogg pages live via chunked POST /v1/transcriptions (X-Recording-Id, X-Options; bypasses stuck H2 warm-up)
     end
 
     User->>Svc: Tap mic again (stop)
     Svc->>Enc: Finish final Ogg page & close request stream (<50 ms)
-    Note over Client,Worker: On 411 Length Required or stale raw-Ogg, retry buffered whole-file with same X-Recording-Id
+    Note over Client,Worker: On stalled stream, post-header body IOException, 411, or stale raw-Ogg, retry buffered whole-file with same X-Recording-Id
 
     Worker->>Worker: Cap body (<=32 MB), parse audio/ogg or base64 JSON & measure audioLength()
     Worker->>D1: store.account() -> expire stale holds (>100s / >210s) & load usage/grant/sub/credit/models
@@ -172,9 +173,12 @@ All 12 tables live in D1 database `word-for-word`:
 
 | Store | Location | Contents |
 | --- | --- | --- |
-| **Main preferences** | `SharedPreferences("phonewhisper")` | `api_key`, `elevenlabs_key`, `cloud_model`, `custom_models`, `verbatim`, `language`, `type_while_talking`, `vibrate`, `analytics`, `keep_history_forever`, `always_save_audio`, `show_with_cursor`, `cursor_hidden_apps`, `known_placeholders`, `shortcut_enabled`, `shortcut_keys`, `shortcut_yiddish_keys`, `shortcut_hold_ms`, `shortcut_block_key`, `acc_disclosure_agreed`, `acc_setup_phase`, `yiddish_training_consent`, `yiddish_install`, `device_token`, `access_code`, `access_who`, `plan_subscribed`, `plan_out`, `plan_out_month`. |
+| **Main preferences** | `SharedPreferences("phonewhisper")` | `api_key`, `elevenlabs_key`, `cloud_model`, `custom_models`, `verbatim`, `language`, `type_while_talking`, `share_speakers`, `vibrate`, `analytics`, `keep_history_forever`, `always_save_audio`, `show_with_cursor`, `cursor_hidden_apps`, `known_placeholders`, `shortcut_enabled`, `shortcut_keys`, `shortcut_yiddish_keys`, `shortcut_hold_ms`, `shortcut_block_key`, `acc_disclosure_agreed`, `acc_setup_phase`, `yiddish_training_consent`, `yiddish_install`, `device_token`, `access_code`, `access_who`, `plan_subscribed`, `plan_out`, `plan_out_month`. |
+| **Website history account** | `SharedPreferences("web_account")` | Save-only API token and Google email for optional `yiddishvoicetotext.com` Yiddish history sync (`WebAccount.kt`). Stored separately from `phonewhisper` so `SettingsBackup` never exports it. |
 | **Button positions** | `SharedPreferences("button_positions")` | Per-package overlay edge and vertical fraction (`"L,0.5"` or `"R,0.5"`). |
-| **Transcription history** | `filesDir/history.json` | JSON array of `{time, text, model, audio?, error?}` entries, atomically written via `.tmp` rename. Pruned at 24 hours unless `keep_history_forever` is true. |
+| **Transcription history** | `filesDir/history.json` | JSON array of `{time, text, model, audio?, error?, speakers?}` entries, atomically written via `.tmp` rename. Pruned at 24 hours unless `keep_history_forever` is true. |
+| **Saved speaker voices** | `filesDir/voices.json` | On-device named 256-dim voice embeddings (`Speakers.kt`) used to auto-name recurring speakers in shared Yiddish files. Never uploaded. |
+| **Website history queue** | `filesDir/web_account_queue.json` | Pending Yiddish takes (`{id, text, seconds, created_at}`) queued for `yiddishvoicetotext.com/api/app/texts` and flushed on app open, service start, next take, and network return (`ACCESS_NETWORK_STATE`). |
 | **Saved audio** | `filesDir/audio/<time>.ogg\|wav` | Kept automatically for failed transcriptions and for all dictations and shared files (`HistoryStore.attachSharedAudio`, async) when `always_save_audio` is enabled. Shared via `FileProvider` (`${applicationId}.files`) or exported into a single ZIP via SAF (`HistoryExport.kt`). |
 | **On-demand VAD weights** | `filesDir/silero-vad-v6.bin` | 1.2 MB little-endian float32 Silero VAD v6 weights downloaded in the background from GitHub `main` (SHA-256 verified) on first dictation (for pause trimming) or when enabling Live transcription. |
 | **Temporary decode & debug cache** | `cacheDir/pcm*`, `cacheDir/shared*`, `cacheDir/recording*`, `cacheDir/update.apk`, `filesDir/fake-mic.pcm` (debug only) | Ephemeral decoded PCM for `ShareActivity` (deleted in `onDestroy` or after `attachSharedAudio`), temp encode outputs, downloaded APK for `selfInstall`, and optional 16 kHz PCM mic override used only in debug emulator tests. |
@@ -189,6 +193,7 @@ All 12 tables live in D1 database `word-for-word`:
 2. **Access Code & Own-Key Isolation:**
    - Access links carry a 12-character code (`X-Access-Code`), which authenticates requests even on GitHub builds (no Play Integrity).
    - ElevenLabs Live (`ElevenLabsLive.kt`) runs strictly with the user's own `elevenlabs_key` directly against ElevenLabs—never through Word for Word's Worker or free minutes.
+   - Optional Google Sign-In (`WebAccount.kt`) is shown only when Yiddish is selected, uses Android Credential Manager (no browser), and stores only a save-only token for `yiddishvoicetotext.com` in isolated private `web_account` prefs (never exported by `SettingsBackup`, never used for Word for Word billing or access codes).
    - PostHog `captureDeepLinks` is explicitly set to `false` in `Analytics.kt` so access-link URLs are never leaked to analytics.
 3. **Abuse Prevention on `POST /v1/transcriptions`:**
    - **Strict payload allowlist (`forwardedBody`):** Only `model` (server-chosen), `input_audio.{data,format}`, optional `language`, and exact per-provider verbatim switches (`azure`, `elevenlabs`, `deepgram`, `assemblyai`) are forwarded to OpenRouter. Clients cannot inject provider routing, remote URLs, or paid add-on flags.
@@ -212,4 +217,5 @@ All 12 tables live in D1 database `word-for-word`:
 | **Google Android Publisher API v3** | Worker → Google API | OAuth2 JWT RS256 (`subscriptionsv2`, `products`, `voidedpurchases`) | `server/src/google.ts` |
 | **PostHog Analytics** | App → `https://us.i.posthog.com` | PostHog Android SDK 3.76.1 (public write-only project key) | `Analytics.kt`, `UploadTiming.kt` |
 | **Yiddish Model Worker (`yiddishtry`)** | App → `yiddishtry` → Worker RPC | HTTPS (`x-password` header + `X-Device-*` headers) + Cloudflare Service Binding `Yiddish` | `YiddishServer.kt`, `server/src/worker.ts` |
+| **Website Yiddish History (`yiddishvoicetotext.com`)** | App → `yiddishvoicetotext.com` (opt-in, Yiddish only) | HTTPS JSON (`POST /api/app/google`, `/api/app/texts`, `/api/app/sign-out`); Credential Manager Google ID token → save-only Bearer key | `WebAccount.kt` |
 | **GitHub Releases & Raw Models** | App → GitHub | HTTPS GET `/releases/latest` (`browser`/`selfInstall`) & `raw.githubusercontent.com/.../models/silero-vad-v6.bin` (SHA-256 verified) | `Updater.kt`, `SileroVad.kt`, `src/browser/UpdateAction.kt`, `src/selfInstall/UpdateAction.kt` |

@@ -2,7 +2,7 @@
 
 > **Audience:** Any future AI coding agent or engineer inheriting this repository cold.
 > **Repository:** `isaacweber613/word-for-word` (public GitHub repo, default branch `main`; forked from `kafkasl/phone-whisper`).
-> **Last verified:** 2026-12-16 against `v0.9.50` (`versionCode = 87`, commit `32db5259`).
+> **Last verified:** 2026-12-20 against `v0.9.59` (`versionCode = 96`, commit `e1803a53`).
 
 ## Executive Summary
 
@@ -13,7 +13,7 @@
 3. Transcribe speech verbatim (no LLM rewriting) via OpenRouter speech-to-text models—either directly with the user's own OpenRouter API key, or through Word for Word's Cloudflare Worker proxy (`server/`) for Google Play free minutes, paid subscriptions, and link-based access grants (with `X-Recording-Id` idempotent holds).
 4. Optionally run **Live transcription** (off by default): either splitting cloud takes at 500 ms pauses via an on-device pure-Kotlin Silero VAD v6 (`SileroVad.kt`, `PauseSplitter.kt`) or—when the user enters their own ElevenLabs API key—streaming directly over WebSocket to ElevenLabs Scribe v3 Live (`ElevenLabsLive.kt`) with in-place partial updates on Android 13+.
 5. Type the exact words at the cursor (Android 13+ Accessibility IME `commitText`, falling back to `ACTION_SET_TEXT`, paste, or clipboard copy).
-6. Transcribe single or multiple shared audio/video files in the background—decoding in batches, encoding Ogg Opus asynchronously, and uploading all cloud files in parallel with notification-only progress (`ShareActivity`, `ShareNotice`), verified clipboard copy (`TranscriptClipboard`), optional shared-audio retention, and one-ZIP History export (`HistoryExport`)—plus optional Yiddish dictation routed to an external Yiddish speech model Worker (`yiddishtry`).
+6. Transcribe single or multiple shared audio/video files in the background—decoding in batches, encoding Ogg Opus asynchronously, and uploading all cloud files in parallel with notification-only progress (`ShareActivity`, `ShareNotice`), Recents replay protection (`autoRemoveFromRecents` + `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` guard), verified clipboard copy (`TranscriptClipboard`), optional shared-audio retention, and one-ZIP History export (`HistoryExport`)—plus optional Yiddish dictation routed to an external Yiddish speech model Worker (`yiddishtry`), optional speaker labels with on-device voice naming for shared Yiddish files (`Speakers`), and optional Credential Manager Google Sign-In to save Yiddish texts to the external website history (`WebAccount`).
 
 ### Distribution & Live Surfaces
 
@@ -28,7 +28,7 @@
 
 ### Tech Stack
 
-- **Android app (`app/`):** Kotlin 2.2.10, Android Gradle Plugin 8.11.1, Java 17, Material Components 1.12.0, OkHttp 5.4.0 (HTTP + WebSocket), PostHog Android SDK 3.76.1, Play Billing 9.1.0 (`play` flavor only), Play Integrity 1.6.0 (`play` flavor only), custom pure-Kotlin Ogg Opus muxer (`OggWriter.kt`) over Android `MediaCodec`, and pure-Kotlin Silero VAD v6 (`SileroVad.kt`, 1.2 MB weights downloaded on demand from `models/silero-vad-v6.bin`). Pure programmatic Views with in-place settings pages (no XML layouts, no Jetpack Compose).
+- **Android app (`app/`):** Kotlin 2.2.10, Android Gradle Plugin 8.11.1, Java 17, Material Components 1.12.0, OkHttp 5.4.0 (HTTP + WebSocket), PostHog Android SDK 3.76.1, Android Credential Manager 1.6.0 + Google ID 1.2.0 (`localeFilters = ["en"]` so library translations do not bloat the APK), Play Billing 9.1.0 (`play` flavor only), Play Integrity 1.6.0 (`play` flavor only), custom pure-Kotlin Ogg Opus muxer (`OggWriter.kt`) over Android `MediaCodec`, and pure-Kotlin Silero VAD v6 (`SileroVad.kt`, 1.2 MB weights downloaded on demand from `models/silero-vad-v6.bin`). Pure programmatic Views with in-place settings pages (no XML layouts, no Jetpack Compose).
 - **Backend (`server/`):** TypeScript 5.9 on Cloudflare Workers + Cloudflare D1 (SQLite), tested with Vitest 5.1 + Miniflare 5.
 - **Static site (`site/`, `docs/`):** Plain HTML/CSS/SVG deployed via Wrangler static assets + GitHub Pages workflow for the privacy policy.
 
@@ -97,7 +97,7 @@ Read only the files needed for your current task:
 | [`codebase-map.md`](codebase-map.md) | Full annotated directory tree, all Android/Worker entry points, and module-by-module symbol reference (including flavor overrides and legacy upstream files). |
 | [`decisions.md`](decisions.md) | Architectural Decision Records (ADRs) from git history and code comments, plus hard invariants ("NEVER break these"). |
 | [`access-and-ops.md`](access-and-ops.md) | Service & dashboard map, secrets/env-var inventory (names & storage locations only), local testing runbook, release/deploy pipelines, and failure recovery. |
-| [`roadmap.md`](roadmap.md) | Verified state as of 2026-12-16, open PRs/branches, known caveats/tech debt, and prioritized next steps through Play production launch. |
+| [`roadmap.md`](roadmap.md) | Verified state as of 2026-12-20, open PRs/branches, known caveats/tech debt, and prioritized next steps through Play production launch. |
 | [`READ-THIS-LAST.md`](READ-THIS-LAST.md) | Candid orientation: the 5 most fragile parts of the codebase, common time-wasting pitfalls, and an exact "first 5 minutes" checklist. |
 
 ### Existing Authoritative Repository Docs
