@@ -26,7 +26,6 @@ import android.widget.ImageView
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
-import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlin.concurrent.thread
 import kotlin.math.abs
@@ -93,11 +92,13 @@ class WhisperAccessibilityService : AccessibilityService() {
     /** Volatile: the recording thread reads it to know when to stop. */
     @Volatile private var state = State.IDLE
     /** The recording that failed to transcribe, kept so a tap can send it again. */
-    private var failedPcm: ByteArray? = null
-    /** The History entry a failed recording was saved to (its audio, entry time), so a later try updates it. */
-    @Volatile private var keptEntry: Pair<ByteArray, Long>? = null
+    private var failed: Recording? = null
     /** History writes run here, one at a time and in order, so saving audio never holds up typing. */
     private val historyWriter = java.util.concurrent.Executors.newSingleThreadExecutor()
+    /** With the storage full a write throws, which used to close the app and lose the recording it was saving. */
+    private fun history(work: () -> Unit) = historyWriter.execute {
+        try { work() } catch (e: Exception) { Log.w(TAG, "Couldn't save to history", e) }
+    }
     /** The current (or failed) take goes to the Yiddish model; see [YiddishServer]. */
     private var yiddishTake = false
     private var consentDialog: android.app.AlertDialog? = null
@@ -113,7 +114,8 @@ class WhisperAccessibilityService : AccessibilityService() {
     private var feedbackLayoutParams: WindowManager.LayoutParams? = null
     @Volatile private var audioRecord: AudioRecord? = null
     private var micReader: Thread? = null
-    private var pcmStream: ByteArrayOutputStream? = null
+    /** The recording being made, in its own file (Recording). Null with Live transcription, which types as it goes. */
+    private var recording: Recording? = null
     /** The same recording, trimmed, compressed and uploaded while it records (cloud takes only, see CloudTranscription.Take). */
     private var dictation: CloudTranscription.Take? = null
 
@@ -415,8 +417,13 @@ class WhisperAccessibilityService : AccessibilityService() {
         eleven?.cancel()
         eleven = null
         handler.removeCallbacksAndMessages(null)
-        stopMic()
-        pcmStream = null
+        // Turned off mid-recording: what was said so far goes to History.
+        val cut = recording
+        recording = null
+        stopMic {
+            cut?.close()
+            if (cut != null) { if (cut.size >= Recording.MIN_BYTES) keepInHistory(cut, Recording.INTERRUPTED, "") else cut.delete() }
+        }
         dictation?.cancel()
         consentDialog?.dismiss()
         instance = null
@@ -885,10 +892,10 @@ class WhisperAccessibilityService : AccessibilityService() {
     }
 
     /** Keeps the recording, also in History with its audio, and turns the button into a retry button. */
-    private fun failWithRetry(pcm: ByteArray, msg: String, model: String = "") {
+    private fun failWithRetry(rec: Recording, msg: String, model: String = "") {
         handler.post {
-            keepInHistory(pcm, msg, model)
-            failedPcm = pcm
+            keepInHistory(rec, msg, model)
+            failed = rec
             state = State.RETRY
             setBusy(false)
             setAppearance(COLOR_RETRY)
@@ -899,34 +906,32 @@ class WhisperAccessibilityService : AccessibilityService() {
     }
 
     private fun retry() {
-        val pcm = failedPcm ?: run { reset("Nothing to retry."); return }
-        failedPcm = null
+        val rec = failed ?: run { reset("Nothing to retry."); return }
+        failed = null
         state = State.TRANSCRIBING
         setAppearance(COLOR_BUSY)
         setBusy(true)
         showFeedback("Trying again...", 1200)
-        if (yiddishTake) transcribeYiddish(pcm) else transcribeApi(pcm)
+        if (yiddishTake) transcribeYiddish(rec) else transcribeApi(rec)
     }
 
     /**
      * A recording that couldn't be typed goes to History with its audio, so it can be played,
      * saved or shared even if no try ever types it (Isaac, 2026-11-24). Runs on the main thread.
      */
-    private fun keepInHistory(pcm: ByteArray, msg: String, model: String) {
-        val kept = keptEntry
-        if (kept != null && kept.first === pcm) {
-            historyWriter.execute { HistoryStore.update(this, kept.second) { it.copy(error = msg) } }
-            return
+    private fun keepInHistory(rec: Recording, msg: String, model: String) = history {
+        if (rec.inHistory) HistoryStore.update(this, rec.time) { it.copy(error = msg) }
+        else {
+            // Without its sound in History, the recording's own file stays, for the next start (Recording.recover).
+            if (HistoryStore.addWithAudio(this, rec, "", model, msg)) rec.saved()
+            rec.inHistory = true
         }
-        val time = System.currentTimeMillis()
-        keptEntry = pcm to time
-        historyWriter.execute { HistoryStore.addWithAudio(this, time, pcm, "", model, msg) }
     }
 
     private fun discardFailed() {
         if (state != State.RETRY) return
-        failedPcm = null
-        keptEntry = null
+        failed?.let { rec -> history { rec.delete() } }
+        failed = null
         reset(null)
         // Isaac (2026-12-03): the 2.5 s "Recording discarded" was annoying; show it for half a second.
         showFeedback("Recording discarded", 500)
@@ -1001,8 +1006,6 @@ class WhisperAccessibilityService : AccessibilityService() {
             return
         }
         val rec = audioRecord!!
-        val out = ByteArrayOutputStream()
-        pcmStream = out
         // "Live transcription": pieces are cut at pauses and compressed as they're sent. Without the
         // speech detector's download, the take records the usual way.
         val live = !yiddish && prefs().getBoolean(PREF_LIVE, false)
@@ -1024,7 +1027,9 @@ class WhisperAccessibilityService : AccessibilityService() {
         // Cloud takes open the upload connection now, then trim, compress and upload while
         // recording, so the text comes back sooner after the stop. Yiddish takes go to the PC as WAV.
         val warm = if (!yiddish && el == null) CloudTranscription.warm(this) else null
-        val cloud = if (yiddish || split != null || el != null) null else CloudTranscription.begin(this, warm)
+        val out = if (split != null || el != null) null else Recording.start(this)
+        recording = out
+        val cloud = if (yiddish || out == null) null else CloudTranscription.begin(this, warm, out.id)
         dictation = cloud
         Analytics.track("recording_started", mapOf("via" to via, "live" to (split != null || el != null),
             "engine" to if (el != null) "elevenlabs" else "openrouter"))
@@ -1055,7 +1060,7 @@ class WhisperAccessibilityService : AccessibilityService() {
                     } else if (split != null) {
                         for (piece in split.feed(buf, n)) handler.post { sendPiece(take, piece) }
                     } else {
-                        out.write(buf, 0, n)
+                        out?.write(buf, n)
                     }
                     cloud?.write(buf, n)
                     bars?.setLevel(levelOf(buf, n))
@@ -1088,27 +1093,30 @@ class WhisperAccessibilityService : AccessibilityService() {
         state = State.TRANSCRIBING
         val cloud = dictation
         dictation = null
-        if (cloud == null) stopMic() else {
-            val out = pcmStream!!
-            pcmStream = null
-            cloud.stoppedNs = stopped
-            stopMic {
-                cloud.drainMs = (System.nanoTime() - stopped) / 1_000_000
-                if (out.size() >= 32000 / 3) {
-                    if (CloudTranscription.ready(this)) cloud.finishUpload()
-                    transcribeApi(out.toByteArray(), cloud)
-                } else { cloud.cancel(); handler.post { tooShort(out.toByteArray()) } }
+        val rec = recording
+        recording = null
+        cloud?.stoppedNs = stopped
+        if (rec == null) stopMic() else stopMic {
+            cloud?.drainMs = (System.nanoTime() - stopped) / 1_000_000
+            rec.close()
+            if (rec.size < Recording.MIN_BYTES) {
+                cloud?.cancel()
+                val empty = rec.size == 0L
+                rec.delete()
+                handler.post { tooShort(empty) }
+            } else if (cloud == null) transcribeYiddish(rec) else {
+                if (CloudTranscription.ready(this)) cloud.finishUpload()
+                transcribeApi(rec, cloud)
             }
         }
         stopPulse()
         buzz()
         setAppearance(COLOR_BUSY)
         setBusy(true)
-        if (cloud != null) return
+        if (rec != null) return
 
         val el = eleven
         if (el != null) {
-            pcmStream = null
             // The button stays busy until the last words come back (elevenListener's onDone).
             el.finish()
             return
@@ -1117,20 +1125,13 @@ class WhisperAccessibilityService : AccessibilityService() {
         val split = splitter
         if (split != null) {
             splitter = null
-            pcmStream = null
             liveStopped = true
             split.finish()?.let { sendPiece(liveTake, it) }
             if (piecesTyped == piecesSent) finishLive()
-            return
         }
-
-        val pcm = pcmStream?.toByteArray() ?: ByteArray(0)
-        pcmStream = null
-        if (pcm.size < 32000 / 3) tooShort(pcm)
-        else if (yiddishTake) transcribeYiddish(pcm) else transcribeApi(pcm)
     }
 
-    private fun tooShort(pcm: ByteArray) = reset(if (pcm.isEmpty())
+    private fun tooShort(empty: Boolean) = reset(if (empty)
         "No audio was recorded. Check that the microphone isn't in use by another app."
         else "Recording too short. Tap, speak, then tap again.")
 
@@ -1144,8 +1145,9 @@ class WhisperAccessibilityService : AccessibilityService() {
         eleven?.cancel()
         eleven = null
         liveStopped = false
-        stopMic()
-        pcmStream = null
+        val thrown = recording
+        recording = null
+        stopMic { thrown?.delete() }
         dictation?.cancel()
         dictation = null
         stopPulse()
@@ -1185,11 +1187,9 @@ class WhisperAccessibilityService : AccessibilityService() {
         if (text != null) {
             lastPiece = text
             o.notice?.let { showFeedback(it, 4000) }
-            historyWriter.execute {
-                try {
-                    if (HistoryStore.alwaysSaveAudio(this)) HistoryStore.addWithAudio(this, System.currentTimeMillis(), pcm, text, o.model)
-                    else HistoryStore.add(this, text, o.model)
-                } catch (e: Exception) { Log.w(TAG, "Couldn't save to history", e) }
+            history {
+                if (HistoryStore.alwaysSaveAudio(this)) HistoryStore.addWithAudio(this, System.currentTimeMillis(), pcm, text, o.model)
+                else HistoryStore.add(this, text, o.model)
             }
             injectText(text)
             return
@@ -1200,7 +1200,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         // Kept in History with its audio, where it can be sent again.
         val msg = result.error ?: NO_WORDS
         val time = System.currentTimeMillis()
-        historyWriter.execute { HistoryStore.addWithAudio(this, time, pcm, "", o.model, msg) }
+        history { HistoryStore.addWithAudio(this, time, pcm, "", o.model, msg) }
         // Out of time: later pieces would be refused too, so the recording stops.
         if (result.errorCode in FreeMinutes.OUT_CODES && state == State.RECORDING) stopAndTranscribe()
         val say = { showFeedback("$msg\nSaved in History.", 4000) }
@@ -1213,12 +1213,10 @@ class WhisperAccessibilityService : AccessibilityService() {
             handler.post {
                 if (take != liveTake) return@post
                 val ctx = this@WhisperAccessibilityService
-                historyWriter.execute {
-                    try {
-                        if (HistoryStore.alwaysSaveAudio(ctx) && pcm.isNotEmpty())
-                            HistoryStore.addWithAudio(ctx, System.currentTimeMillis(), pcm, text, ElevenLabsLive.HISTORY_MODEL)
-                        else HistoryStore.add(ctx, text, ElevenLabsLive.HISTORY_MODEL)
-                    } catch (e: Exception) { Log.w(TAG, "Couldn't save to history", e) }
+                history {
+                    if (HistoryStore.alwaysSaveAudio(ctx) && pcm.isNotEmpty())
+                        HistoryStore.addWithAudio(ctx, System.currentTimeMillis(), pcm, text, ElevenLabsLive.HISTORY_MODEL)
+                    else HistoryStore.add(ctx, text, ElevenLabsLive.HISTORY_MODEL)
                 }
                 val typedOver = typeDraft(text, final = true)
                 if (!typedOver) injectText(text)
@@ -1240,7 +1238,7 @@ class WhisperAccessibilityService : AccessibilityService() {
                 if (pcm.isNotEmpty()) {
                     val ctx = this@WhisperAccessibilityService
                     val time = System.currentTimeMillis()
-                    historyWriter.execute { HistoryStore.addWithAudio(ctx, time, pcm, "", ElevenLabsLive.HISTORY_MODEL, message) }
+                    history { HistoryStore.addWithAudio(ctx, time, pcm, "", ElevenLabsLive.HISTORY_MODEL, message) }
                 }
                 showFeedback(if (pcm.isNotEmpty()) "$message\nSaved in History." else message, 4000)
             }
@@ -1253,7 +1251,6 @@ class WhisperAccessibilityService : AccessibilityService() {
                 // A bad key or no credits while still talking: the recording stops.
                 if (state == State.RECORDING) {
                     stopMic()
-                    pcmStream = null
                     stopPulse()
                     buzz()
                 }
@@ -1299,22 +1296,22 @@ class WhisperAccessibilityService : AccessibilityService() {
     }
 
     /** A Yiddish take: the Yiddish model on Isaac's PC (see [YiddishServer]). */
-    private fun transcribeYiddish(pcm: ByteArray) {
-        val seconds = Math.round(pcm.size / 3200.0) / 10.0
+    private fun transcribeYiddish(rec: Recording) {
+        val seconds = Math.round(rec.size / 3200.0) / 10.0
         val appVersion = BuildConfig.VERSION_NAME
         val install = YiddishServer.installId(this)
-        YiddishServer.transcribe(this, WavWriter.encode(pcm), appVersion, install) { result ->
+        YiddishServer.transcribe(this, WavWriter.encode(rec.pcm()), appVersion, install) { result ->
             if (!result.text.isNullOrBlank()) {
                 Analytics.track("transcribed", mapOf("model" to "yiddish-pc", "seconds" to seconds, "backup_model" to false, "free_minutes" to false))
                 // Signed in to the website (WebAccount): the text goes to its history too.
                 WebAccount.save(this, result.text, seconds)
-                handleTranscriptionResult(result.text, "yiddish-pc", pcm)
+                handleTranscriptionResult(result.text, "yiddish-pc", rec)
             } else if (YiddishServer.isOff(result)) {
                 yiddishTake = false
                 handler.post { showFeedback(YiddishServer.OFF_NOTICE, 3000) }
-                transcribeApi(pcm)
+                transcribeApi(rec)
             } else {
-                failTranscription(pcm, "yiddish-pc", result)
+                failTranscription(rec, "yiddish-pc", result)
             }
         }
     }
@@ -1335,7 +1332,7 @@ class WhisperAccessibilityService : AccessibilityService() {
                 val ms = System.currentTimeMillis() - t0
                 Log.i(TAG, "Local transcription: ${ms}ms, ${samples.size / SAMPLE_RATE}s audio")
 
-                handleTranscriptionResult(text, pcm = pcm)
+                handleTranscriptionResult(text)
             } catch (e: Exception) {
                 Log.e(TAG, "Local transcription failed", e)
                 handler.post {
@@ -1349,14 +1346,14 @@ class WhisperAccessibilityService : AccessibilityService() {
     }
 
     /** [cloud] is the same recording already trimmed, compressed and partly uploaded, when there is one. */
-    private fun transcribeApi(pcm: ByteArray, cloud: CloudTranscription.Take? = null) {
-        if (!CloudTranscription.ready(this)) { cloud?.cancel(); failWithRetry(pcm, CloudTranscription.NO_KEY); return }
-        CloudTranscription.send(this, pcm, cloud) { o ->
+    private fun transcribeApi(rec: Recording, cloud: CloudTranscription.Take? = null) {
+        if (!CloudTranscription.ready(this)) { cloud?.cancel(); failWithRetry(rec, CloudTranscription.NO_KEY); return }
+        CloudTranscription.send(this, rec, cloud) { o ->
             if (o.text != null) {
                 o.notice?.let { showFeedback(it, 4000) }
-                handleTranscriptionResult(o.text, o.model, pcm, cloud?.stoppedNs)
+                handleTranscriptionResult(o.text, o.model, rec, cloud?.stoppedNs)
             } else {
-                failTranscription(pcm, o.model, o.failure!!)
+                failTranscription(rec, o.model, o.failure!!)
             }
         }
     }
@@ -1366,17 +1363,19 @@ class WhisperAccessibilityService : AccessibilityService() {
      * empty answer, so the button goes back to the mic and a tap starts a new recording.
      * Other failures (network, server) keep the recording for a retry.
      */
-    private fun failTranscription(pcm: ByteArray, model: String, result: TranscriberClient.Result) {
+    private fun failTranscription(rec: Recording, model: String, result: TranscriberClient.Result) {
         if (CloudTranscription.trackFailure(model, result)) {
+            history { rec.delete() }
             handler.post { reset(NO_WORDS) }
         } else {
-            failWithRetry(pcm, result.error ?: NO_WORDS, model)
+            failWithRetry(rec, result.error ?: NO_WORDS, model)
         }
     }
 
-    /** [usedModel] is the model that wrote [text], saved with it in history; [pcm] is the recording. */
-    private fun handleTranscriptionResult(text: String?, usedModel: String? = null, pcm: ByteArray? = null, stoppedNs: Long? = null) {
+    /** [usedModel] is the model that wrote [text], saved with it in history; [rec] is the recording. */
+    private fun handleTranscriptionResult(text: String?, usedModel: String? = null, rec: Recording? = null, stoppedNs: Long? = null) {
         if (text.isNullOrBlank()) {
+            history { rec?.delete() }
             handler.post {
                 toast("No speech detected")
                 state = State.IDLE
@@ -1389,21 +1388,15 @@ class WhisperAccessibilityService : AccessibilityService() {
         // Save your exact words to history (kept 24 hours, or forever if that's turned on).
         val model = usedModel ?: if (prefs().getBoolean("use_local", false)) "local"
                     else prefs().getString("cloud_model", TranscriberClient.DEFAULT_MODEL) ?: ""
-        val kept = keptEntry?.takeIf { pcm != null && it.first === pcm }
-        if (kept != null) keptEntry = null
-        historyWriter.execute {
-            try {
-                if (kept != null) {
-                    // An earlier try failed and saved this recording; it now gets its text.
-                    HistoryStore.update(this, kept.second) { it.copy(text = text, model = model, error = null) }
-                } else if (pcm != null && HistoryStore.alwaysSaveAudio(this)) {
-                    HistoryStore.addWithAudio(this, System.currentTimeMillis(), pcm, text, model)
-                } else {
-                    HistoryStore.add(this, text, model)
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Couldn't save to history", e)
+        history {
+            // An earlier try that failed saved this recording; it now gets its text.
+            val updated = rec?.inHistory == true &&
+                HistoryStore.update(this, rec.time) { it.copy(text = text, model = model, error = null) }
+            if (!updated) {
+                if (rec != null && HistoryStore.alwaysSaveAudio(this)) HistoryStore.addWithAudio(this, rec, text, model)
+                else HistoryStore.add(this, text, model)
             }
+            rec?.delete()
         }
 
         val usePostProcessing = prefs().getBoolean("use_post_processing", false)

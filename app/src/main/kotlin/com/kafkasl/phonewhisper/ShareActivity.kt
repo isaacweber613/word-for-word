@@ -571,7 +571,7 @@ class ShareActivity : AppCompatActivity() {
                 catch (e: Exception) {
                     Log.w(TAG, "Couldn't save shared audio", e)
                     Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(app, "Saved the text but couldn�?Tt save the audio", Toast.LENGTH_LONG).show()
+                        Toast.makeText(app, "Saved the text but couldn’t save the audio", Toast.LENGTH_LONG).show()
                     }
                 }
             }
@@ -583,8 +583,8 @@ class ShareActivity : AppCompatActivity() {
         if (notice == null && skipped > 0) notice = "Couldn't read the sound in $skipped of the files."
         // Android 13 and newer show their own "copied" preview.
         val message = when {
-            entry == null -> "Couldn�?Tt save to History"
-            copy == TranscriptClipboard.Result.FAILED -> "Couldn�?Tt confirm the copy. Tap the text in History to retry."
+            entry == null -> "Couldn’t save to History"
+            copy == TranscriptClipboard.Result.FAILED -> "Couldn’t confirm the copy. Tap the text in History to retry."
             notice != null -> notice
             copy == TranscriptClipboard.Result.VERIFIED && Build.VERSION.SDK_INT < 33 -> "Copied to clipboard"
             else -> null

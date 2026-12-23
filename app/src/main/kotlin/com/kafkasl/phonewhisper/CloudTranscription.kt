@@ -79,7 +79,7 @@ object CloudTranscription {
      * The settings are read when the take starts. [write] each piece from the microphone; then
      * [send] it, or [cancel] it.
      */
-    class Take internal constructor(context: Context, private val warm: UploadTiming?) {
+    class Take internal constructor(context: Context, private val warm: UploadTiming?, recording: String) {
         private val app = context.applicationContext
         internal val target: TranscriberClient.Target
         internal val stream: OggOpus.Stream?
@@ -93,7 +93,7 @@ object CloudTranscription {
             // The app's own name for this recording, on every try at it (the upload while recording, the
             // whole file sent again, the backup model), so Word for Word's server counts it once.
             target = (if (t.viaServer) t.withToken(FreeMinutes.deviceToken(app)) else t)
-                .withRecording(java.util.UUID.randomUUID().toString())
+                .withRecording(recording)
             // Sent while recording only as Ogg to a built-in model, and once the phone has its
             // device token (the first recording on a phone waits for Google Play the usual way).
             val needsToken = target.viaServer && FreeMinutes.available && !BuildConfig.DEBUG && target.deviceToken == null
@@ -139,8 +139,9 @@ object CloudTranscription {
         }
     }
 
-    /** Starts a dictation take (see [Take]). */
-    fun begin(context: Context, warm: UploadTiming? = null) = Take(context, warm)
+    /** Starts a dictation take (see [Take]). [recording] is its name on every try ([Recording.id]). */
+    fun begin(context: Context, warm: UploadTiming? = null, recording: String = java.util.UUID.randomUUID().toString()) =
+        Take(context, warm, recording)
 
     /**
      * Transcribes a recording made with [take] (null for one made without, like after the Yiddish
@@ -148,15 +149,23 @@ object CloudTranscription {
      * the Ogg can't be used.
      */
     fun send(context: Context, pcm: ByteArray, take: Take?, callback: (Outcome) -> Unit) =
-        run(context, pcm.size, { WavWriter.encode(pcm) }, take, callback)
+        run(context, pcm.size.toLong(), { WavWriter.encode(pcm) }, take, null, callback)
+
+    /**
+     * The same for a dictation's [rec]. A later try, without its [take], sends the same compressed file under the same
+     * name, so a recording the server already typed, whose answer never arrived, isn't counted again (review 2026-12-23).
+     */
+    fun send(context: Context, rec: Recording, take: Take?, callback: (Outcome) -> Unit) =
+        run(context, rec.size, { WavWriter.encode(rec.pcm()) }, take, rec, callback)
 
     /** [wav] is 16 kHz, 16-bit mono, as WavWriter makes it; compressed here before it's sent. */
     fun run(context: Context, wav: ByteArray, callback: (Outcome) -> Unit) =
-        run(context, wav.size - 44, { wav }, null, callback)
+        run(context, wav.size - 44L, { wav }, null, null, callback)
 
-    private fun run(context: Context, pcmBytes: Int, wavOf: () -> ByteArray, take: Take?, callback: (Outcome) -> Unit) {
+    private fun run(context: Context, pcmBytes: Long, wavOf: () -> ByteArray, take: Take?, rec: Recording?,
+                    callback: (Outcome) -> Unit) {
         // A recording made without a take (a shared file, or after the Yiddish PC was off) gets its own name too.
-        var target = take?.target ?: targetFor(context).withRecording(java.util.UUID.randomUUID().toString())
+        var target = take?.target ?: targetFor(context).withRecording(rec?.id ?: java.util.UUID.randomUUID().toString())
         val model = target.model
         val deviceId = target.deviceId
         // Audio length to a tenth of a second (32,000 bytes a second), for usage stats.
@@ -243,12 +252,14 @@ object CloudTranscription {
             // A take's stream already has everything but the last moments. It has nothing when its
             // gate heard no speech at all: the whole recording then goes as WAV, so a word Silero
             // missed still reaches the model.
-            ogg = if (stream != null) take.finishUpload() else OggOpus.encode(wav, bitRate)
+            val before = rec?.sent
+            ogg = if (stream != null) take.finishUpload() else before?.first ?: OggOpus.encode(wav, bitRate)
             compressMs = if (stream != null) take.compressMs else (System.nanoTime() - t) / 1_000_000
             if (stream != null && ogg != null) {
                 sentSeconds = Math.round(stream.samplesKept / 1600.0) / 10.0
                 streamed = take.upload
-            }
+            } else if (before != null) sentSeconds = before.second
+            ogg?.let { rec?.sent = it to sentSeconds }
             Log.i(TAG, "Compressed $pcmBytes bytes to ${ogg?.size ?: 0} in $compressMs ms (${sentSeconds} s of $seconds s sent)")
             if (deviceId != null) {
                 // Usually saved long ago; only the first recording on a phone waits for Google Play here.
