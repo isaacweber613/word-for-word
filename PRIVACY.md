@@ -1,6 +1,6 @@
 # Privacy policy for Word for Word
 
-Last updated: December 16, 2026. Developer: Isaac Weber.
+Last updated: December 23, 2026. Developer: Isaac Weber.
 
 Word for Word is an Android dictation app. You tap a floating button, speak, and the app types your exact words into the text box you're in.
 
@@ -8,9 +8,9 @@ Word for Word is an Android dictation app. You tap a floating button, speak, and
 
 Tapping the floating button records audio until you tap again. With your own API key, the app sends the recording directly from your phone to OpenRouter. OpenRouter passes the audio to the speech-to-text model you picked. In the Play Store build, if you have not entered a key, the recording goes through Word for Word's server (a Cloudflare Worker), which passes it to OpenRouter. That server processes the recording in transit and does not store the recording or transcription in its database.
 
-For free minutes, the app also sends a SHA-256 hash of its Android device ID. The server stores that hash, the UTC calendar month, and seconds used in a Cloudflare D1 database to enforce the monthly allowance. The hash can stay the same after reinstalling the app. These records currently have no automatic deletion schedule.
+For free minutes, the app also sends a SHA-256 hash of its Android device ID. The server stores that hash, the UTC calendar month, and seconds used in a Cloudflare D1 database to enforce the monthly allowance. The hash can stay the same after reinstalling the app. These records currently have no automatic deletion schedule. So that a recording sent again after a lost connection is counted once, the server also keeps, with that hash, the recording's length, the time, and a one-way fingerprint made from its sound and a random name. The sound can't be rebuilt from it. The server deletes it the next time the phone uses the server, once it is more than about seven minutes old.
 
-To stop free minutes from being used by anything other than the Play Store app, the Play Store build asks Google Play Integrity, once per install, to confirm that it is the app from Google Play on a phone that passes Google Play's basic checks. Google Play handles that check under its own terms and gives the app a token tied to the same device hash. The app sends the token to Word for Word's server, which asks Google to read it, keeps nothing from it, and gives the phone a code it sends with each later request.
+To stop free minutes from being used by anything other than the Play Store app, the Play Store build asks Google Play Integrity, once per install, to confirm that it is the app from Google Play on a phone that passes Google Play's basic checks. Google Play handles that check under its own terms and gives the app a token tied to the same device hash. The app sends the token to Word for Word's server, which asks Google to read it, keeps nothing from it, and gives the phone a code it sends with each later request. If the check fails, the server keeps the device hash, the phone's maker and model, its Android and app versions, why the check failed, how many times, and when, so the developer can help. That record is deleted if the phone passes later, unless the developer gave that phone hours.
 
 If you subscribe or buy extra hours in the Play Store build, Google Play takes the payment. The app sends the purchase token Google Play gives it to Word for Word's server, with the same device hash. The server checks the purchase with Google and stores the token, the product, when the paid month ends, the hash of each phone it is used on, and the time used and left. Word for Word never receives your card details, name or Google account.
 
@@ -22,7 +22,11 @@ The developer's list of people with hours holds the name he typed for each perso
 
 When you share an audio or video file to Word for Word from another app, the app takes its sound on your phone and sends it the same way as a recording. The text is copied to your clipboard and saved in History.
 
-Outside the Yiddish mode below, the app doesn't send your audio or text anywhere else.
+## Live transcription with ElevenLabs
+
+If you turn on Live transcription and enter your own ElevenLabs API key, the app sends what the microphone hears straight from your phone to [ElevenLabs](https://elevenlabs.io) while you record, instead of to OpenRouter. ElevenLabs handles it under its own terms and privacy policy.
+
+Outside that and the Yiddish mode below, the app doesn't send your audio or text anywhere else.
 
 OpenRouter and the model provider handle your audio under their own terms and privacy policies.
 
@@ -42,8 +46,8 @@ To delete that account: tap the same settings row, then Delete account, or open 
 
 ## What stays on your phone
 
-- **Your OpenRouter API key**, stored in the app's private storage.
-- **Your transcription history**, stored in the app's private storage. When a recording can't be typed, its audio is saved there with the entry; with Always save audio turned on, every recording's audio is saved. By default the app deletes entries and their audio after 24 hours. You can choose to keep them, and you can delete them at any time.
+- **Your OpenRouter API key**, and your ElevenLabs API key if you enter one, stored in the app's private storage.
+- **Your transcription history**, stored in the app's private storage. When a recording can't be typed, its audio is saved there with the entry; with Always save audio turned on, every recording's audio is saved. While you record, the sound is kept in a file in that storage and deleted once your words are typed; if the app is stopped in the middle, the recording goes to your history the next time the app starts. By default the app deletes entries and their audio after 24 hours. You can choose to keep them, and you can delete them at any time.
 
 Uninstalling the app deletes both.
 
