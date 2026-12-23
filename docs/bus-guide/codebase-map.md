@@ -31,7 +31,7 @@
 │       │   ├── AndroidManifest.xml                # Links cleartext localhost network_security_config
 │       │   └── res/xml/network_security_config.xml # Cleartext HTTP for localhost / 127.0.0.1
 │       ├── test/
-│       │   ├── kotlin/.../        # 18 JVM JUnit 4 unit test files
+│       │   ├── kotlin/.../        # 17 JVM JUnit 4 unit test files
 │       │   └── resources/silero-expected.txt      # Reference Silero VAD probabilities for SileroVadTest
 │       └── androidTest/
 │           ├── assets/speech15s.pcm               # 15 s 16 kHz PCM test fixture
@@ -143,7 +143,7 @@
 | `HistoryActivity.kt` | `COPY_ENTRY`, `render()`, `copyTranscript()`, `togglePlay()`, `share()` | Displays history list with `BackBar` header, 4-line folding (`… Show more` / `Show less`), `Keep history forever` & `Always save audio` toggles, Clear all, verified clipboard copy (`TranscriptClipboard`, with Try-again / Share-text fallback dialog and `COPY_ENTRY` focus handler), **Name speakers** dialog for Yiddish speaker-labeled entries (`Speakers.remember`), `HistoryStore.audioReady` observer, inline `MediaPlayer` playback, SAF document Save, and `FileProvider` Share. |
 | `SubscribeSheet.kt` | `SubscribeSheet.offers()`, `SubscribeSheet.offer()`, `SubscribeSheet.show()`, `SubscribeActivity` | Bottom-sheet purchase prompt for Play build out-of-time states (`OUT_FREE`, `OUT_HOURS`). Launches `Billing.subscribe` or `Billing.buyHours` directly; falls back to feedback bubble if Android blocks background activity launch after 1.5 s. |
 | `Shortcut.kt` | `Shortcut` (pref helpers + `keyName`, `describe`), `ShortcutMatcher` (`onDown`, `holdElapsed`, `onUp`, `blocks`) | Physical keyboard/keypad shortcut matcher supporting multi-key chords, configurable hold duration, optional single-key consumption (`blockKey`), flip-phone bounce filter (`BOUNCE_MS = 300`), and double-trigger guard (`REFIRE_MS = 1000`). |
-| `BackgroundSettings.kt` | `Vendor`, `Step`, `vendor()`, `steps()`, `open()`, `hasRecentsLock()` | OEM battery/autostart guidance (`dontkillmyapp`-style) for Xiaomi, Samsung, Huawei, Honor, OPPO/OnePlus/realme, vivo/iQOO, ASUS, Meizu, Transsion, and stock Android, with fallback to App Info. |
+| `BackgroundSettings.kt` | `Vendor`, `Step`, `vendor()`, `steps()`, `open()` | OEM battery/autostart guidance (`dontkillmyapp`-style) for Xiaomi, Samsung, Huawei, Honor, OPPO/OnePlus/realme, vivo/iQOO, ASUS, Meizu, Transsion, and stock Android, with fallback to App Info. |
 | `SettingsBackup.kt` | `export()`, `parse()`, `apply()`, `THIS_PHONE` | Typed JSON backup/restore of `phonewhisper` SharedPreferences while preserving device-bound keys (`device_token`, `acc_disclosure_agreed`, `yiddish_training_consent`, `yiddish_install`). |
 | `Analytics.kt` | `Analytics.init()`, `enabled()`, `setEnabled()`, `track()`, `WordForWordApp` | PostHog wrapper (`sessionReplay = false`, `captureDeepLinks = false`), registers `flavor` and `debug_build` super-properties. |
 | `UploadTiming.kt` | `UploadTiming` (`OkHttp.EventListener`), `waitingOnReusedHttp2` | Captures DNS, connect, connection reuse, send, TTFB wait, Worker/OpenRouter headers, and byte counts per upload into PostHog `warm_timing` / `upload_timing`. Tracks `@Volatile waitingOnReusedHttp2` on reused HTTP/2 `head` warm-up probes (cleared on response headers or completion) so `TranscriberClient.uploadClient()` can bypass an unanswered reused HTTP/2 socket. |
@@ -163,7 +163,7 @@
 ### 3.3 Legacy Upstream Files (Present in Repo, Disabled at Runtime)
 
 Inherited from `kafkasl/phone-whisper` and kept in-tree but hidden/forced off by `MainActivity.kt` (`use_local = false`, `use_post_processing = false`):
-- `LocalTranscriber.kt`, `ModelDownloader.kt`, `PostProcessor.kt`, and `app/src/main/kotlin/com/k2fsa/sherpa/onnx/*` (`OfflineRecognizer.kt`, `OfflineStream.kt`, `Vad.kt`, `FeatureConfig.kt`, `HomophoneReplacerConfig.kt`, `QnnConfig.kt`). No native `.so` Sherpa-ONNX binaries are shipped in the APK.
+- `LocalTranscriber.kt`, `ModelDownloader.kt`, `PostProcessor.kt`, and `app/src/main/kotlin/com/k2fsa/sherpa/onnx/*` (`OfflineRecognizer.kt`, `OfflineStream.kt`, `FeatureConfig.kt`, `HomophoneReplacerConfig.kt`, `QnnConfig.kt`). No native `.so` Sherpa-ONNX binaries are shipped in the APK.
 
 ### 3.4 Cloudflare Worker Modules (`server/src/`)
 
@@ -176,6 +176,6 @@ Inherited from `kafkasl/phone-whisper` and kept in-tree but hidden/forced off by
 
 ### 3.5 Test Suites
 
-- **Android JVM unit tests (`app/src/test/`):** `AudioSplitterTest`, `ElevenLabsLiveTest` (opt-in live integration test when `ELEVENLABS_KEY_FILE` is set), `FastFallbackTest` (also verifies OkHttp defaults on `TranscriberClient.client`, shared pool + `70 s` read timeout on `fullResponseClient`, and bypassing unanswered reused HTTP/2 warm-ups), `HistoryExportTest`, `ModelDownloaderTest`, `MonoResamplerTest`, `OggWriterTest`, `PauseSplitterTest`, `PostProcessorTest`, `SettingsBackupTest`, `ShortcutMatcherTest`, `SileroVadTest` (checks pure-Kotlin VAD against `silero-expected.txt` onnxruntime output), `SpeakersTest`, `SpeechGateTest`, `TranscriberClientTest`, `TranscriptClipboardUnitTest`, `UpdaterTest`, `WavWriterTest`.
+- **Android JVM unit tests (`app/src/test/`):** `AudioSplitterTest`, `FastFallbackTest` (also verifies OkHttp defaults on `TranscriberClient.client`, shared pool + `70 s` read timeout on `fullResponseClient`, and bypassing unanswered reused HTTP/2 warm-ups), `HistoryExportTest`, `ModelDownloaderTest`, `MonoResamplerTest`, `OggWriterTest`, `PauseSplitterTest`, `PostProcessorTest`, `SettingsBackupTest`, `ShortcutMatcherTest`, `SileroVadTest` (checks pure-Kotlin VAD against `silero-expected.txt` onnxruntime output), `SpeakersTest`, `SpeechGateTest`, `TranscriberClientTest`, `TranscriptClipboardUnitTest`, `UpdaterTest`, `WavWriterTest`.
 - **Android instrumented tests (`app/src/androidTest/`):** `AfterStopSpeedTest` (release gate: warm post-stop Ogg finish `<50 ms`, stop-to-first-upload-byte `<50 ms`, and `stalledStreamRetriesIntactWithTheSameRecordingId` on `speech15s.pcm` against local `FakeServer`), `AmrShareTest`, `InstantTextBench`, `ShareBatchTest` (13 parallel cloud files against a barrier fake server, including mid-batch `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` replay check), `ShareRecentsTest` (`restoredShareClosesEvenWithoutSavedState` and `finishedShareLeavesRecentsAndSameFileCanBeSharedAgain`), `SharedHistoryTest`, and `TranscriptClipboardTest`, using `TestRunner` (disables PostHog).
 - **Server tests (`server/test/`):** `index.test.ts` (unit tests against in-memory store & Node SQLite D1 shim), `local.test.ts` (adversarial burst, spoofing, refund, hangup, and hold-expiry tests against real bundled Worker in Miniflare via `local-run.ts`), and `yiddish-e2e.test.ts` (opt-in cross-repo E2E test with real `yiddishtry` Worker + Python stand-in model servers).
