@@ -42,7 +42,8 @@
  *                            Or raw Ogg ("Content-Type: audio/ogg") with the rest of that body,
  *                            minus input_audio, as JSON in X-Options; the app streams it while recording.
  *                            X-Recording-Id (the app's own name for the recording) makes every try at
- *                            the same recording hold and count once (review 2026-12-07).
+ *                            the same recording hold and count once (review 2026-12-07; the same
+ *                            sound too, recordingKey).
  *   HEAD /v1/transcriptions  the app's warm-up; answers 204 with "X-Accepts-Audio: ogg".
  *   GET  /v1/usage           {"used_seconds", "free_seconds", "month", "subscribed", "out", "access", "plan"}
  *   POST /v1/purchases       {"product_id", "purchase_token"}: a Google Play purchase to check
@@ -571,6 +572,19 @@ function recordingOf(request: Request): string | null {
   return /^[A-Za-z0-9_.-]{8,64}$/.test(id) ? id : null;
 }
 
+/**
+ * The name a recording is held and counted under: the phone's own name for it and its sound together, so every try at
+ * the same recording counts once and any other sound counts as its own recording (review 2026-12-23).
+ */
+async function recordingKey(id: string, audio: string | Uint8Array): Promise<string> {
+  const sound = typeof audio === "string" ? new TextEncoder().encode(audio) : audio;
+  const name = new TextEncoder().encode(id + "\n");
+  const all = new Uint8Array(name.length + sound.length);
+  all.set(name);
+  all.set(sound, name.length);
+  return [...new Uint8Array(await crypto.subtle.digest("SHA-256", all))].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 /** Device labels that pass: basic integrity is enough (Isaac, 2026-11-22); the stronger ones include it. */
 const DEVICE_LABELS = ["MEETS_BASIC_INTEGRITY", "MEETS_DEVICE_INTEGRITY", "MEETS_STRONG_INTEGRITY"];
 
@@ -789,7 +803,8 @@ export async function handle(request: Request, env: Env, store: Store, now = new
   // The phone's own name for the recording (X-Recording-Id) makes a retry of it, after its upload dropped or the
   // whole file went again, find that hold instead of holding again (review 2026-12-07), and find it counted once it
   // was: then this call sends the audio and counts nothing.
-  const id = crypto.randomUUID(), at = Date.now(), recording = recordingOf(request);
+  const named = recordingOf(request), recording = named ? await recordingKey(named, audio) : null;
+  const id = crypto.randomUUID(), at = Date.now();
   const options = choices(a, now.getTime(), free, grantOnly);
   // One atomic reservation for a new recording. A collision returns the original hold.
   let claim: Claim | null = null;
@@ -801,14 +816,6 @@ export async function handle(request: Request, env: Env, store: Store, now = new
   // A retry may have used the last second, leaving no bucket to reserve from.
   if (!claim && recording) claim = await store.claimed(device, recording);
   if (!claim) return outOfTime(a, now.getTime(), free);
-  // A retry must be the same recording: its audio can't be longer than the first try's hold, bar one second for how
-  // each side measured it. A try that counted nothing may be longer (the app's WAV fallback sends the untrimmed audio
-  // after a model refused the trimmed Ogg). Without this, one paid recording's ID could type a longer one for free.
-  const remembered = claim.kind === "settled" ? claim.seconds : claim.hold.seconds;
-  const uncharged = claim.kind === "reused" && claim.charged === 0;
-  if (!uncharged && length > remembered + 1) {
-    return error(400, "That recording is longer than the one it was sent as.", "recording_changed");
-  }
   const settling = claim.kind === "settled" ? null : claim.hold;
   const bucket = settling?.bucket ?? options[0]?.bucket ?? "free";
   const models = bucket !== "free" || subscribed(a.sub, now.getTime()) ? a.models.paid : a.models.free;
