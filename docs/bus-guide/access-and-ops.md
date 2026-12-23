@@ -40,7 +40,6 @@
 | `JAVA_HOME` | Required | Shell env (or `.dev/jdk-17*`) | JDK 17 required by Gradle and AGP 8.11.1. |
 | `ANDROID_HOME` | Required | Shell env (`$LOCALAPPDATA/Android/Sdk` fallback) | Android SDK (`compileSdk 36`, `build-tools`, `platform-tools`, `emulator`). |
 | `WFW_AVD` | Optional | Shell env | Emulator AVD name used by `scripts/release.sh` for `AfterStopSpeedTest` (defaults to `wfw_instant_bench_api37`). |
-| `ELEVENLABS_KEY_FILE` | Optional (test only) | Shell env | Path to a local file containing an ElevenLabs API key; enables the opt-in live `ElevenLabsLiveTest` JVM test. |
 | `-PserviceUrl=<url>` | Optional (test only) | Gradle CLI property | Overrides `BuildConfig.SERVICE_URL` in `play` flavor for local (`http://localhost:8787`) or Wrangler preview testing. **Never pass on release builds.** |
 | `POSTHOG_KEY` / `POSTHOG_HOST` | Configured | `app/build.gradle.kts` | Public write-only PostHog project key (`phc_*`, cannot read data). Set empty to disable analytics in custom forks. |
 | `YiddishServer.PASSWORD` | Configured | `YiddishServer.kt` | Shared `x-password` header value for `yiddishtry` Worker (takes still require Play Integrity + quota via RPC). |
@@ -80,7 +79,6 @@ cd server && npx wrangler versions upload --preview-alias my-test
   adb shell am broadcast -a com.isaacweber.wordforword.DEBUG_DICTATE --es text "hello world"
   ```
 - **Debug fake microphone audio (for emulator dictation / Live tests):** In debug builds, placing a 16 kHz 16-bit mono PCM file at the app's private `filesDir/fake-mic.pcm` feeds it in place of the live microphone during recording.
-- **Opt-in live ElevenLabs test:** Set `ELEVENLABS_KEY_FILE` to a local file holding an ElevenLabs API key and run `./gradlew testBrowserDebugUnitTest --tests '*ElevenLabsLiveTest*'`.
 - **No Play Store on AOSP/`google_apis` emulators:** Play Integrity and Play Billing purchase UIs cannot complete on standard `google_apis` AVDs. Use a real phone on the Play Closed Testing track (or a `google_apis_playstore` image + Play license tester account) to test billing/integrity end to end.
 - **Testing physical keyboard shortcuts:** `adb shell input keyevent` bypasses `AccessibilityService.onKeyEvent()`. Use low-level `adb shell sendevent` (discover device path with `getevent -p`, ensure AVD has `hw.keyboard=yes`).
 - **UI-automation conflict:** UI-automator/accessibility inspection tools pause `WhisperAccessibilityService` while attached. Detach them and use `adb shell input tap` when testing the floating mic button.
