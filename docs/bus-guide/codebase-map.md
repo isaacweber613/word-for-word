@@ -31,7 +31,7 @@
 │       │   ├── AndroidManifest.xml                # Links cleartext localhost network_security_config
 │       │   └── res/xml/network_security_config.xml # Cleartext HTTP for localhost / 127.0.0.1
 │       ├── test/
-│       │   ├── kotlin/.../        # 17 JVM JUnit 4 unit test files
+│       │   ├── kotlin/.../        # 18 JVM JUnit 4 unit test files
 │       │   └── resources/silero-expected.txt      # Reference Silero VAD probabilities for SileroVadTest
 │       └── androidTest/
 │           ├── assets/speech15s.pcm               # 15 s 16 kHz PCM test fixture
@@ -176,6 +176,6 @@ Inherited from `kafkasl/phone-whisper` and kept in-tree but hidden/forced off by
 
 ### 3.5 Test Suites
 
-- **Android JVM unit tests (`app/src/test/`):** `AudioSplitterTest`, `FastFallbackTest` (also verifies OkHttp defaults on `TranscriberClient.client`, shared pool + `70 s` read timeout on `fullResponseClient`, and bypassing unanswered reused HTTP/2 warm-ups), `HistoryExportTest`, `ModelDownloaderTest`, `MonoResamplerTest`, `OggWriterTest`, `PauseSplitterTest`, `PostProcessorTest`, `SettingsBackupTest`, `ShortcutMatcherTest`, `SileroVadTest` (checks pure-Kotlin VAD against `silero-expected.txt` onnxruntime output), `SpeakersTest`, `SpeechGateTest`, `TranscriberClientTest`, `TranscriptClipboardUnitTest`, `UpdaterTest`, `WavWriterTest`.
+- **Android JVM unit tests (`app/src/test/`):** `AudioSplitterTest`, `ElevenLabsLiveTest` (opt-in live integration test when `ELEVENLABS_KEY_FILE` is set), `FastFallbackTest` (also verifies OkHttp defaults on `TranscriberClient.client`, shared pool + `70 s` read timeout on `fullResponseClient`, and bypassing unanswered reused HTTP/2 warm-ups), `HistoryExportTest`, `ModelDownloaderTest`, `MonoResamplerTest`, `OggWriterTest`, `PauseSplitterTest`, `PostProcessorTest`, `SettingsBackupTest`, `ShortcutMatcherTest`, `SileroVadTest` (checks pure-Kotlin VAD against `silero-expected.txt` onnxruntime output), `SpeakersTest`, `SpeechGateTest`, `TranscriberClientTest`, `TranscriptClipboardUnitTest`, `UpdaterTest`, `WavWriterTest`.
 - **Android instrumented tests (`app/src/androidTest/`):** `AfterStopSpeedTest` (release gate: warm post-stop Ogg finish `<50 ms`, stop-to-first-upload-byte `<50 ms`, and `stalledStreamRetriesIntactWithTheSameRecordingId` on `speech15s.pcm` against local `FakeServer`), `AmrShareTest`, `InstantTextBench`, `ShareBatchTest` (13 parallel cloud files against a barrier fake server, including mid-batch `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` replay check), `ShareRecentsTest` (`restoredShareClosesEvenWithoutSavedState` and `finishedShareLeavesRecentsAndSameFileCanBeSharedAgain`), `SharedHistoryTest`, and `TranscriptClipboardTest`, using `TestRunner` (disables PostHog).
 - **Server tests (`server/test/`):** `index.test.ts` (unit tests against in-memory store & Node SQLite D1 shim), `local.test.ts` (adversarial burst, spoofing, refund, hangup, and hold-expiry tests against real bundled Worker in Miniflare via `local-run.ts`), and `yiddish-e2e.test.ts` (opt-in cross-repo E2E test with real `yiddishtry` Worker + Python stand-in model servers).
