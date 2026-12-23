@@ -553,14 +553,12 @@ describe("transcription server", () => {
       expect(s.free).toBeCloseTo(25, 5);
     });
 
-    it("refuses a longer recording under the ID of one it already counted", async () => {
-      // Otherwise one paid recording's ID could type a longer one for free.
+    it("counts a longer recording under the ID of one it already counted as its own", async () => {
       const { s, store } = memoryStore();
       expect((await send(store)).status).toBe(200);
       const longer = await handle(transcribe(60, {}, withId()), env, store, now, ok);
-      expect(longer.status).toBe(400);
-      expect((await longer.json() as { error: { code: string } }).error.code).toBe("recording_changed");
-      expect(s.free).toBeCloseTo(10, 5);
+      expect(longer.status).toBe(200);
+      expect(s.free).toBeCloseTo(70, 5);
     });
   });
 

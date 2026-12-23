@@ -582,16 +582,16 @@ describe("a local run of the server", () => {
       .first<{ seconds: number }>().then((r) => r?.seconds ?? 0);
     const named = (d: string) => ({ ...phone(d), "X-Recording-Id": rid });
 
-    it("rolls back duplicate reservations and rejects a longer retry before settlement", async () => {
+    it("rolls back duplicate reservations and holds a longer recording on its own", async () => {
       const d = deviceId(70), release = holdOpenRouter(10);
       const send = (seconds: number) => server.fetch("/v1/transcriptions", { method: "POST", headers: named(d), body: recording(seconds) });
       const first = send(10);
       await server.eventually(async () => openrouterCalls().length, (n) => n === 1);
       const statuses = await burst([() => send(10), () => send(10), () => send(60)], release);
-      expect(statuses).toEqual([200, 200, 400]);
+      expect(statuses).toEqual([200, 200, 200]);
       expect((await first).status).toBe(200);
-      expect(openrouterCalls()).toHaveLength(3);
-      expect(await usage(d)).toBeCloseTo(10, 6);
+      expect(openrouterCalls()).toHaveLength(4);
+      expect(await server.eventually(() => usage(d), (s) => Math.abs(s - 20) < 1e-6)).toBeCloseTo(20, 6);
     });
 
     it("holds and counts it once when the whole file follows a dropped streaming upload", async () => {
@@ -646,7 +646,26 @@ describe("a local run of the server", () => {
       server.calls.length = 0;
     });
 
-    it("refuses a longer recording sent under the ID of one it already counted", async () => {
+    it("counts each recording by its own sound, whatever name it was sent under", async () => {
+      const sound = (k: number) => { const b = Buffer.from(wav(60)); for (let i = 44; i < b.length; i += 97) b[i] = (k * 31 + i) & 63; return recordingOf(b, "wav"); };
+      server.stand.openrouter = async () => Response.json({ text: "hi", usage: { seconds: 60, cost: 60 * 0.1 / 3600 } });
+      const post = (d: string, k: number) => server.fetch("/v1/transcriptions", { method: "POST", headers: named(d), body: sound(k) });
+      const d = deviceId(71);
+      for (let k = 0; k < 3; k++) expect((await post(d, k)).status).toBe(200);
+      expect((await post(d, 2)).status).toBe(200);   // a real retry
+      expect(await server.eventually(() => usage(d), (s) => Math.abs(s - 180) < 1e-6)).toBeCloseTo(180, 6);
+      // After a try that counted nothing, too, and at the same moment.
+      const e = deviceId(72), typed = server.stand.openrouter;
+      server.stand.openrouter = async () => Response.json({ error: { message: "no" } }, { status: 400 });
+      expect((await post(e, 0)).status).toBe(400);
+      expect(await server.eventually(() => usage(e), (s) => s === 0)).toBe(0);
+      server.stand.openrouter = typed;
+      expect((await Promise.all([1, 2, 3].map((k) => post(e, k)))).map((r) => r.status)).toEqual([200, 200, 200]);
+      expect(await server.eventually(() => usage(e), (s) => Math.abs(s - 180) < 1e-6)).toBeCloseTo(180, 6);
+      server.calls.length = 0;
+    });
+
+    it("counts a longer recording sent under the ID of one it already counted", async () => {
       // Review 2026-12-11: the row read for a retry left out what it charged, so a counted recording looked like one
       // that counted nothing, and its ID typed a longer recording for free.
       const d = deviceId(69), headers = named(d);
@@ -654,9 +673,9 @@ describe("a local run of the server", () => {
       expect((await server.fetch("/v1/transcriptions", { method: "POST", headers, body: recording(20) })).status).toBe(200);
       expect(await server.eventually(() => usage(d), (s) => Math.abs(s - 20) < 1e-6)).toBeCloseTo(20, 6);
       const longer = await server.fetch("/v1/transcriptions", { method: "POST", headers, body: recording(60) });
-      expect(longer.status).toBe(400);
-      expect(openrouterCalls()).toHaveLength(1);
-      expect(await usage(d)).toBeCloseTo(20, 6);
+      expect(longer.status).toBe(200);
+      expect(openrouterCalls()).toHaveLength(2);
+      expect(await server.eventually(() => usage(d), (s) => Math.abs(s - 40) < 1e-6)).toBeCloseTo(40, 6);
       server.calls.length = 0;
     });
   });
