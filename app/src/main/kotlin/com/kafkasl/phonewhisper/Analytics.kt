@@ -54,6 +54,9 @@ class WordForWordApp : Application() {
     override fun onCreate() {
         super.onCreate()
         Analytics.init(this)
+        // A dictation cut off when the app last stopped goes to History.
+        val cutOff = Recording.leftover(this)
+        if (cutOff.isNotEmpty()) kotlin.concurrent.thread(name = "recover") { Recording.recover(this, cutOff) }
         // Once per install, Google Play vouches for this phone to the free-minutes server.
         FreeMinutes.registerSoon(this)
         // A new process has no shared files in progress; drop a notice left by one Android closed.

@@ -59,7 +59,8 @@ object HistoryStore {
                 })
         }
         val tmp = File(ctx.filesDir, "$FILE.tmp")
-        tmp.writeText(arr.toString())
+        // On the storage before it replaces the old file, so losing power can't leave an empty History.
+        java.io.FileOutputStream(tmp).use { it.write(arr.toString().toByteArray()); it.fd.sync() }
         check(tmp.renameTo(file(ctx))) { "Couldn't save history" }
     }
 
@@ -79,16 +80,32 @@ object HistoryStore {
      * Android 10. Returns the file name, or null if it couldn't be written. Takes a moment, so
      * call it off the main thread.
      */
-    private fun saveAudio(ctx: Context, time: Long, pcm: ByteArray): String? = try {
+    private fun saveAudio(ctx: Context, time: Long, pcm: ByteArray): String? {
         val wav = WavWriter.encode(pcm)
         val ogg = OggOpus.encode(wav)
-        val name = "$time." + if (ogg != null) "ogg" else "wav"
-        audioDir(ctx).mkdirs()
-        File(audioDir(ctx), name).writeBytes(ogg ?: wav)
-        name
-    } catch (e: Exception) {
-        Log.w(TAG, "Couldn't save the recording", e)
-        null
+        return saveAudio(ctx, time, ogg != null) { it.writeBytes(ogg ?: wav) }
+    }
+
+    /** The same from a file of PCM, a piece at a time, so a long recording is never whole in memory. */
+    private fun saveAudio(ctx: Context, time: Long, pcm: File): String? =
+        saveAudio(ctx, time, true) { check(OggOpus.encodeFiles(listOf(pcm), it)) } ?: saveAudio(ctx, time, false) { f ->
+            f.outputStream().buffered().use { out ->
+                out.write(WavWriter.header(pcm.length()))
+                pcm.inputStream().use { it.copyTo(out) }
+            }
+        }
+
+    private fun saveAudio(ctx: Context, time: Long, ogg: Boolean, write: (File) -> Unit): String? {
+        val file = File(audioDir(ctx), "$time." + if (ogg) "ogg" else "wav")
+        return try {
+            audioDir(ctx).mkdirs()
+            write(file)
+            file.name
+        } catch (e: Exception) {
+            Log.w(TAG, "Couldn't save the recording", e)
+            file.delete() // Full storage leaves a part of it.
+            null
+        }
     }
 
     /** Returns the new entry's time, which [update] uses to find it again. */
@@ -143,22 +160,49 @@ object HistoryStore {
      */
     fun addWithAudio(ctx: Context, time: Long, pcm: ByteArray, text: String, model: String, error: String? = null) {
         val audio = saveAudio(ctx, time, pcm)
-        synchronized(lock) {
-            val entries = read(ctx)
-            entries.add(0, Entry(time, text, model, audio, error))
-            write(ctx, pruned(ctx, entries))
-        }
+        addEntry(ctx, Entry(time, text, model, audio, error))
     }
 
-    /** Changes the entry saved at [time], for example when a kept recording is typed on a later try. */
-    fun update(ctx: Context, time: Long, change: (Entry) -> Entry) = synchronized(lock) {
-        write(ctx, read(ctx).map { if (it.time == time) change(it) else it })
+    /** A dictation with its sound, at its own [Recording.time]. False when the sound couldn't be saved with it. */
+    fun addWithAudio(ctx: Context, rec: Recording, text: String, model: String, error: String? = null): Boolean {
+        val audio = rec.wholeFile()?.let { saveAudio(ctx, rec.time, it) } ?: saveAudio(ctx, rec.time, rec.pcm())
+        addEntry(ctx, Entry(rec.time, text, model, audio, error))
+        return audio != null
+    }
+
+    /**
+     * A recording cut off in an earlier run of the app ([Recording.recover]), dated now so it is kept as long as any
+     * other. False, with nothing added, when its sound couldn't be saved.
+     */
+    internal fun addRecovered(ctx: Context, pcm: File, error: String): Boolean {
+        val taken = synchronized(lock) { read(ctx).map { it.time }.toSet() }
+        var time = System.currentTimeMillis()
+        while (time in taken) time++
+        val audio = saveAudio(ctx, time, pcm) ?: return false
+        try { addEntry(ctx, Entry(time, "", "", audio, error)) }
+        catch (e: Exception) { File(audioDir(ctx), audio).delete(); throw e }
+        return true
+    }
+
+    private fun addEntry(ctx: Context, entry: Entry) = synchronized(lock) {
+        val entries = read(ctx)
+        entries.add(0, entry)
+        write(ctx, pruned(ctx, entries))
+    }
+
+    /** Changes the entry saved at [time], for example when a kept recording is typed on a later try. False when it's gone. */
+    fun update(ctx: Context, time: Long, change: (Entry) -> Entry): Boolean = synchronized(lock) {
+        val entries = read(ctx)
+        val found = entries.any { it.time == time }
+        if (found) write(ctx, entries.map { if (it.time == time) change(it) else it })
+        found
     }
 
     fun all(ctx: Context): List<Entry> = synchronized(lock) {
         val entries = read(ctx)
         val kept = pruned(ctx, entries)
-        if (kept.size != entries.size) write(ctx, kept)
+        // Showing History must work with the storage full too; the next change writes it.
+        if (kept.size != entries.size) try { write(ctx, kept) } catch (e: Exception) { Log.w(TAG, "Couldn't save history", e) }
         kept
     }
 
