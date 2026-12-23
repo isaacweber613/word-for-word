@@ -71,11 +71,6 @@ object BackgroundSettings {
         }
     }
 
-    /** Whether the maker lets you lock an app in the recent apps, which exempts it from "clear all". */
-    fun hasRecentsLock(vendor: Vendor) = vendor in setOf(
-        Vendor.XIAOMI, Vendor.HUAWEI, Vendor.HONOR, Vendor.OPPO, Vendor.VIVO, Vendor.MEIZU, Vendor.TRANSSION,
-    )
-
     fun steps(vendor: Vendor, packageName: String): List<Step> = buildList {
         when (vendor) {
             Vendor.XIAOMI -> {

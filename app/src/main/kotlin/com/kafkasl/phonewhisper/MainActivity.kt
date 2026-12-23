@@ -4,8 +4,6 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
-import android.graphics.Color
-import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -18,11 +16,8 @@ import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import com.google.android.material.button.MaterialButton
-import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.radiobutton.MaterialRadioButton
-import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -93,10 +88,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var speakersRow: LinearLayout
     private lateinit var webAccountRow: LinearLayout
     private lateinit var languageRowSub: TextView
-    private lateinit var promptRowSub: TextView
-    private lateinit var promptRow: LinearLayout
-    private lateinit var modelContainer: LinearLayout
-    private lateinit var promptContainer: LinearLayout
     private lateinit var shortcutSwitch: MaterialSwitch
     private lateinit var shortcutRowSub: TextView
     private lateinit var shortcutKeysRow: LinearLayout
@@ -115,21 +106,6 @@ class MainActivity : AppCompatActivity() {
     private var audioAsked = false
     private var setupWasIncomplete = false
     private var setupDialogStep: SetupStep? = null
-
-    private val modelRows = mutableMapOf<String, ModelRowViews>()
-    private val promptRows = mutableMapOf<String, PromptRowViews>()
-
-    private data class ModelRowViews(
-        val radio: MaterialRadioButton,
-        val progress: LinearProgressIndicator,
-        val subtitle: TextView,
-        val dlBtn: MaterialButton
-    )
-
-    private data class PromptRowViews(
-        val radio: MaterialRadioButton,
-        val subtitle: TextView
-    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -273,23 +249,9 @@ class MainActivity : AppCompatActivity() {
         elevenRowSub = elevenRow.findViewWithTag("subtitle")
         transcriptionPage.addView(elevenRow)
 
-        // Local Models section
-        modelContainer = vertical(0)
-        for (m in MODEL_CATALOG) modelContainer.addView(buildModelRow(m))
-        // Not added to the screen: this fork doesn't ship the on-phone speech engine.
-
-        // --- Post-Processing (removed from the screen) ---
-        // This fork never rewrites your words, so the cleanup option is gone and any
-        // earlier "on" setting is turned off. The views below are built but not shown.
+        // This fork has no on-phone engine and never rewrites your words, so old choices from
+        // earlier versions are reset and there are no model or cleanup rows.
         prefs().edit().putBoolean("use_post_processing", false).apply()
-
-        promptContainer = vertical(0)
-        for (preset in promptPresets()) promptContainer.addView(buildPromptRow(preset))
-
-        promptRow = settingsRow("Edit current prompt", currentPrompt()) { promptPostProcessing() }
-        promptRowSub = promptRow.findViewWithTag("subtitle")
-        promptRowSub.maxLines = 2
-        promptRowSub.ellipsize = android.text.TextUtils.TruncateAt.END
 
         // --- Mic button page ---
         val micPage = page("Mic button")
@@ -493,15 +455,13 @@ class MainActivity : AppCompatActivity() {
     private enum class SetupStep { MIC, ACCESSIBILITY, API_KEY, DONE }
 
     private fun nextSetupStep(): SetupStep {
-        val useLocal = prefs().getBoolean("use_local", false)
-        val usePostProcessing = prefs().getBoolean("use_post_processing", false)
         val hasKey = !prefs().getString("api_key", "").isNullOrBlank()
-        // The Play build's free minutes need no key; cleanup (post-processing) still does.
+        // The Play build's free minutes need no key.
         val canTranscribe = hasKey || FreeMinutes.available || Access.code(this) != null
         return when {
             !hasPerm(Manifest.permission.RECORD_AUDIO) -> SetupStep.MIC
             WhisperAccessibilityService.instance == null -> SetupStep.ACCESSIBILITY
-            (!useLocal && !canTranscribe) || (usePostProcessing && !hasKey) -> SetupStep.API_KEY
+            !canTranscribe -> SetupStep.API_KEY
             else -> SetupStep.DONE
         }
     }
@@ -923,161 +883,12 @@ class MainActivity : AppCompatActivity() {
             android.net.Uri.fromParts("package", packageName, null)))
     }
 
-    // --- Model Rows ---
-
-    private fun buildModelRow(model: Model): View {
-        val radio = MaterialRadioButton(this).apply {
-            isClickable = false
-            buttonTintList = ColorStateList.valueOf(attrColor(com.google.android.material.R.attr.colorPrimary))
-        }
-        val dlBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialIconButtonStyle).apply {
-            text = "↓"
-            textSize = 18f
-            setTextColor(attrColor(com.google.android.material.R.attr.colorPrimary))
-        }
-        
-        val progress = LinearProgressIndicator(this).apply {
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(LP_MATCH, dp(4)).apply {
-                topMargin = dp(8)
-            }
-        }
-
-        val rightContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(dlBtn)
-            addView(radio)
-        }
-
-        val row = settingsRow(
-            if (model.recommended) model.name else model.name,
-            "${model.quality} · ${model.sizeMb} MB",
-            rightContainer
-        ) {
-            onModelAction(model)
-        }
-        
-        val textContainer = row.getChildAt(0) as LinearLayout
-        textContainer.addView(progress)
-        
-        modelRows[model.archive] = ModelRowViews(
-            radio, progress, textContainer.findViewWithTag("subtitle"), dlBtn
-        )
-        refreshCard(model)
-        
-        return row
-    }
-
-    private fun onModelAction(model: Model) {
-        val views = modelRows[model.archive] ?: return
-
-        if (ModelDownloader.isInstalled(this, model)) {
-            selectModel(model.archive)
-            return
-        }
-
-        views.dlBtn.isEnabled = false
-        views.progress.visibility = View.VISIBLE
-        views.progress.isIndeterminate = false
-        views.subtitle.text = "Starting download..."
-
-        ModelDownloader.download(this, model) { state ->
-            runOnUiThread {
-                when (state) {
-                    is DownloadState.Downloading -> {
-                        views.progress.progress = (state.progress * 100).toInt()
-                        views.subtitle.text = "Downloading: ${(state.progress * 100).toInt()}%"
-                    }
-                    is DownloadState.Extracting -> {
-                        views.progress.isIndeterminate = true
-                        views.subtitle.text = "Extracting..."
-                    }
-                    is DownloadState.Done -> {
-                        views.progress.visibility = View.GONE
-                        selectModel(model.archive)
-                        toast("${model.name} ready!")
-                    }
-                    is DownloadState.Error -> {
-                        views.progress.visibility = View.GONE
-                        views.subtitle.text = "Error: ${state.message}"
-                        views.dlBtn.isEnabled = true
-                    }
-                }
-            }
-        }
-    }
-
-    private fun selectModel(archive: String) {
-        prefs().edit().putString("model_name", archive).apply()
-        WhisperAccessibilityService.instance?.reloadModel()
-        refreshAllCards(); refresh()
-    }
-
-    private fun refreshCard(model: Model) {
-        val views = modelRows[model.archive] ?: return
-        val active = prefs().getString("model_name", "") == model.archive
-        val installed = ModelDownloader.isInstalled(this, model)
-        
-        views.radio.isChecked = active
-        views.radio.visibility = if (installed) View.VISIBLE else View.GONE
-        views.dlBtn.visibility = if (installed) View.GONE else View.VISIBLE
-        
-        if (views.progress.visibility == View.GONE) {
-            views.subtitle.text = "${model.quality} · ${model.sizeMb} MB"
-        }
-    }
-
-    private fun refreshAllCards() = MODEL_CATALOG.forEach { refreshCard(it) }
-
-    // --- Prompt Rows ---
-
-    private fun buildPromptRow(preset: PromptPreset): View {
-        val radio = MaterialRadioButton(this).apply {
-            isClickable = false
-            buttonTintList = ColorStateList.valueOf(attrColor(com.google.android.material.R.attr.colorPrimary))
-        }
-
-        val row = settingsRow(preset.title, preset.subtitle, radio) {
-            selectPrompt(preset.key)
-        }
-
-        promptRows[preset.key] = PromptRowViews(radio, row.findViewWithTag("subtitle"))
-        refreshPromptRow(preset)
-        return row
-    }
-
-    private fun selectPrompt(key: String) {
-        val prompt = when (key) {
-            "custom" -> customPrompt()
-            else -> promptPresets().firstOrNull { it.key == key }?.prompt
-        } ?: return
-        prefs().edit().putString("post_processing_prompt", prompt).apply()
-        refreshPromptRows(); refresh()
-    }
-
-    private fun refreshPromptRow(preset: PromptPreset) {
-        val views = promptRows[preset.key] ?: return
-        val current = currentPrompt()
-        val active = when (preset.key) {
-            "custom" -> current != PostProcessor.DEV_PROMPT && current != PostProcessor.SIMPLE_PROMPT
-            else -> current == preset.prompt
-        }
-        views.radio.isChecked = active
-        views.subtitle.text = if (preset.key == "custom") customPromptSummary() else preset.subtitle
-    }
-
-    private fun refreshPromptRows() = promptPresets().forEach { refreshPromptRow(it) }
-
     // --- State Updates ---
 
     private fun refresh() {
         val audio = hasPerm(Manifest.permission.RECORD_AUDIO)
         val acc = WhisperAccessibilityService.instance != null
-        val useLocal = prefs().getBoolean("use_local", false)
-        val usePostProcessing = prefs().getBoolean("use_post_processing", false)
         val hasKey = !prefs().getString("api_key", "").isNullOrBlank()
-        val hasModel = LocalTranscriber.availableModels(this).isNotEmpty()
 
         audioRowSub.text = if (audio) "Granted" else "Tap to grant permission"
         accRowSub.text = if (acc) "Enabled" else "Tap to enable in settings"
@@ -1089,17 +900,14 @@ class MainActivity : AppCompatActivity() {
             "Audio permission".takeIf { !audio }, "Accessibility service".takeIf { !acc }, "Keep running".takeIf { !keepDone }
         ).let { if (it.isEmpty()) "" else "Not done: " + it.joinToString(", ") }
 
-        modelContainer.visibility = if (useLocal) View.VISIBLE else View.GONE
         // With free minutes, Word for Word picks the model, so there's nothing to choose.
-        cloudModelRow.visibility = if (useLocal || FreeMinutes.inUse(this)) View.GONE else View.VISIBLE
-        verbatimRow.visibility = if (useLocal) View.GONE else View.VISIBLE
+        cloudModelRow.visibility = if (FreeMinutes.inUse(this)) View.GONE else View.VISIBLE
         val cloudModel = currentModel()
         cloudModelRowSub.text = TranscriberClient.summaryFor(cloudModel)
         // Only models that accept a language show the row.
         val modelLanguages = TranscriberClient.languagesFor(cloudModel)
-        languageRow.visibility = if (useLocal) View.GONE else View.VISIBLE
         val language = prefs().getString("language", "auto") ?: "auto"
-        speakersRow.visibility = if (!useLocal && YiddishServer.enabled(prefs())) View.VISIBLE else View.GONE
+        speakersRow.visibility = if (YiddishServer.enabled(prefs())) View.VISIBLE else View.GONE
         webAccountRow.visibility = speakersRow.visibility
         webAccountRow.findViewWithTag<TextView>("subtitle").text = WebAccount.email(this)
             ?.let { "Signed in as $it. Your Yiddish texts are saved to your history there" }
@@ -1110,8 +918,6 @@ class MainActivity : AppCompatActivity() {
             language == "auto" -> "Auto: the model guesses"
             else -> "Auto: no ${TranscriberClient.LANGUAGES[language]} on this model"
         }
-        promptContainer.visibility = if (usePostProcessing) View.VISIBLE else View.GONE
-        promptRow.visibility = if (usePostProcessing) View.VISIBLE else View.GONE
 
         val apiKey = prefs().getString("api_key", "") ?: ""
         if (Billing.available) {
@@ -1149,20 +955,7 @@ class MainActivity : AppCompatActivity() {
         elevenRowSub.text = "For ElevenLabs Live" +
             (if (elevenKey.length > 7) " · ${elevenKey.take(6)}...${elevenKey.takeLast(4)}" else if (elevenKey.isNotBlank()) " · Set" else "")
 
-        val prompt = currentPrompt()
-        promptRowSub.text = prompt
-
-        val cur = prefs().getString("model_name", "") ?: ""
-        if (cur.isBlank() || !File(filesDir, "models/$cur").exists()) {
-            MODEL_CATALOG.firstOrNull { ModelDownloader.isInstalled(this, it) }
-                ?.let { selectModel(it.archive) }
-        }
-
-        // Ready logic
-        val localReady = useLocal && hasModel
-        val cloudReady = !useLocal && (hasKey || FreeMinutes.available || Access.code(this) != null)
-        val postReady = !usePostProcessing || hasKey
-        val ready = audio && acc && (localReady || cloudReady) && postReady
+        val ready = audio && acc && (hasKey || FreeMinutes.available || Access.code(this) != null)
 
         val shortcutOn = Shortcut.enabled(prefs())
         statusSubtitle.text = "Setup required. Tap here to continue"
@@ -1191,9 +984,6 @@ class MainActivity : AppCompatActivity() {
         shortcutBlockSwitch.isChecked = block
         shortcutBlockRowSub.text = if (block) "On: the key only starts and stops talking"
                                    else "Off: the key also does its normal job"
-
-        refreshAllCards()
-        refreshPromptRows()
     }
 
     private fun appLabel(pkg: String): String = try {
@@ -1563,30 +1353,6 @@ class MainActivity : AppCompatActivity() {
         return ContextCompat.getDrawable(this, tv.resourceId)
     }
 
-    private fun promptPostProcessing() {
-        val input = EditText(this).apply {
-            hint = "Prompt"
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            minLines = 3
-            gravity = Gravity.TOP or Gravity.START
-            setText(currentPrompt())
-        }
-        android.app.AlertDialog.Builder(this)
-            .setTitle("Edit current prompt")
-            .setView(input.apply { setPadding(dp(24), dp(8), dp(24), dp(8)) })
-            .setPositiveButton("Save") { _, _ ->
-                val text = input.text.toString().trim()
-                val finalPrompt = if (text.isBlank()) PostProcessor.DEFAULT_PROMPT else text
-                prefs().edit()
-                    .putString("custom_post_processing_prompt", finalPrompt)
-                    .putString("post_processing_prompt", finalPrompt)
-                    .apply()
-                refresh()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
     // --- UI Helpers ---
 
     private fun settingsRow(title: String, subtitle: String, widget: View? = null, onClick: (() -> Unit)? = null): LinearLayout {
@@ -1654,38 +1420,6 @@ class MainActivity : AppCompatActivity() {
         orientation = LinearLayout.VERTICAL
         setPadding(padH, padV, padH, padV)
     }
-
-    private fun currentPrompt() = prefs().getString("post_processing_prompt", PostProcessor.DEFAULT_PROMPT) ?: PostProcessor.DEFAULT_PROMPT
-    private fun customPrompt() = prefs().getString("custom_post_processing_prompt", PostProcessor.DEFAULT_PROMPT) ?: PostProcessor.DEFAULT_PROMPT
-
-    private fun customPromptSummary(): String {
-        val prompt = customPrompt()
-        return if (prompt == PostProcessor.DEFAULT_PROMPT) "Your edited prompt"
-        else prompt.replace("\n", " ")
-    }
-
-    private data class PromptPreset(val key: String, val title: String, val subtitle: String, val prompt: String)
-
-    private fun promptPresets() = listOf(
-        PromptPreset(
-            key = "dev",
-            title = "Dev cleanup",
-            subtitle = "Best for coding, CLI, and project names",
-            prompt = PostProcessor.DEV_PROMPT
-        ),
-        PromptPreset(
-            key = "simple",
-            title = "Simple cleanup",
-            subtitle = "Grammar, punctuation, and light cleanup",
-            prompt = PostProcessor.SIMPLE_PROMPT
-        ),
-        PromptPreset(
-            key = "custom",
-            title = "Custom",
-            subtitle = customPromptSummary(),
-            prompt = customPrompt()
-        )
-    )
 
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
     private fun hasPerm(p: String) = ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
