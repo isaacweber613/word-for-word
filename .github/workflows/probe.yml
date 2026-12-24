@@ -1,0 +1,72 @@
+name: CI timing probe (temporary)
+on:
+  push:
+    branches: [ci/probe-1224]
+permissions:
+  contents: read
+jobs:
+  seed:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [testBrowserDebugUnitTest, compileSelfInstallDebugKotlin]
+        sha: [2a274191, 14206c05, 20349da7]
+    steps:
+      - uses: actions/checkout@v6
+        with: {fetch-depth: 0}
+      - run: git checkout -q ${{ matrix.sha }}
+      - uses: actions/setup-java@v5
+        with: {distribution: temurin, java-version: 17}
+      - uses: gradle/actions/setup-gradle@v5
+        with: {cache-cleanup: never, cache-read-only: true}
+      - run: ./gradlew ${{ matrix.task }}
+      - uses: actions/cache/save@v6
+        with:
+          path: |
+            .gradle
+            app/build
+          key: probe-${{ github.run_id }}-${{ matrix.task }}-${{ matrix.sha }}
+  measure:
+    needs: seed
+    name: "${{ matrix.t.sha }} ${{ matrix.v }} ${{ matrix.task }}"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 18
+      matrix:
+        task: [testBrowserDebugUnitTest, compileSelfInstallDebugKotlin]
+        t:
+          - {sha: d28eaaf5, base: 2a274191}
+          - {sha: 20349da7, base: 14206c05}
+          - {sha: 5884499d, base: 20349da7}
+        v: [now, inc, inc-c1, inc-c1-inproc]
+    steps:
+      - uses: actions/checkout@v6
+        with: {fetch-depth: 0}
+      - name: Check out the real commit, plus a comment so no cached result matches it
+        run: |
+          git checkout -q ${{ matrix.t.sha }}
+          f=$(git show --name-only --format= HEAD -- app/src/main | grep '\.kt$' | head -1)
+          echo "// probe ${{ github.run_id }}" >> "$f"; echo "$f"
+      - uses: actions/setup-java@v5
+        with: {distribution: temurin, java-version: 17}
+      - uses: gradle/actions/setup-gradle@v5
+        with: {cache-cleanup: never, cache-read-only: true}
+      - name: Restore compiled
+        if: matrix.v != 'now'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            .gradle
+            app/build
+          key: probe-${{ github.run_id }}-${{ matrix.task }}-${{ matrix.t.base }}
+          fail-on-cache-miss: true
+      - name: Build
+        run: |
+          case "${{ matrix.v }}" in
+            now|inc) ./gradlew ${{ matrix.task }} --info > out.txt 2>&1 ;;
+            inc-c1) ./gradlew ${{ matrix.task }} --info "-Dorg.gradle.jvmargs=-Xmx3g -XX:TieredStopAtLevel=1" > out.txt 2>&1 ;;
+            *) ./gradlew ${{ matrix.task }} --info "-Dorg.gradle.jvmargs=-Xmx3g -XX:TieredStopAtLevel=1" -Pkotlin.compiler.execution.strategy=in-process > out.txt 2>&1 ;;
+          esac || { tail -60 out.txt; exit 1; }
+          grep -iE "incremental|> Task .*compile|BUILD|actionable|Compiled .* files|kotlin sources" out.txt | head -60
