@@ -67,6 +67,8 @@ class HistoryActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        androidx.core.content.ContextCompat.registerReceiver(this, unlocked, android.content.IntentFilter(Intent.ACTION_USER_PRESENT),
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         root.addView(BackBar.make(this, "History") { finish() })
@@ -150,13 +152,23 @@ class HistoryActivity : AppCompatActivity() {
         })
     }
 
-    override fun onStart() {
-        super.onStart()
-        // Back from the lock screen (blockedByLock): copy again once this screen has focus.
-        if (intent.hasExtra(COPY_AFTER_UNLOCK)) {
-            intent.putExtra(COPY_ENTRY, intent.getLongExtra(COPY_AFTER_UNLOCK, -1))
-            intent.removeExtra(COPY_AFTER_UNLOCK)
-        }
+    /** Finishes the copy [blockedByLock] couldn't, once Android agrees the phone is unlocked. */
+    private fun copyIfUnlocked() {
+        if (!intent.hasExtra(COPY_AFTER_UNLOCK) || !hasWindowFocus() ||
+            getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked) return
+        intent.putExtra(COPY_ENTRY, intent.getLongExtra(COPY_AFTER_UNLOCK, -1))
+        intent.removeExtra(COPY_AFTER_UNLOCK)
+        copyRequested()
+    }
+
+    // Focus can come back just before Android marks the phone unlocked, so its own signal counts too.
+    private val unlocked = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context, i: Intent) = copyIfUnlocked()
+    }
+
+    override fun onDestroy() {
+        unregisterReceiver(unlocked)
+        super.onDestroy()
     }
 
     override fun onResume() {
@@ -166,7 +178,13 @@ class HistoryActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus || !intent.hasExtra(COPY_ENTRY)) return
+        if (!hasFocus) return
+        copyIfUnlocked()
+        copyRequested()
+    }
+
+    private fun copyRequested() {
+        if (!intent.hasExtra(COPY_ENTRY)) return
         val time = intent.getLongExtra(COPY_ENTRY, -1)
         intent.removeExtra(COPY_ENTRY)
         val entry = HistoryStore.all(this).firstOrNull { it.time == time }
