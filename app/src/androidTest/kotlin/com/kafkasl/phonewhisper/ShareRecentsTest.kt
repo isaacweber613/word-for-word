@@ -4,11 +4,12 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ShareRecentsTest {
@@ -58,7 +59,12 @@ class ShareRecentsTest {
                 scenario.moveToState(Lifecycle.State.DESTROYED)
             }
             // Android can finish removing a task between listing it and asking for its info.
-            assertFalse(manager.appTasks.any { it.taskInfo?.persistentId == id })
+            // It removes the task on its own time, after the screen is destroyed.
+            val end = SystemClock.uptimeMillis() + 5_000
+            while (manager.appTasks.any { it.taskInfo?.persistentId == id }) {
+                assertTrue("the finished share should leave Recents", SystemClock.uptimeMillis() < end)
+                Thread.sleep(20)
+            }
         }
     }
 }
