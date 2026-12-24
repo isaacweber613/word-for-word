@@ -8,14 +8,12 @@ jobs:
   seed:
     runs-on: ubuntu-latest
     strategy:
-      fail-fast: false
       matrix:
-        task: [testBrowserDebugUnitTest, compileSelfInstallDebugKotlin]
-        sha: [2a274191, 14206c05, 20349da7]
+        task: [testBrowserDebugUnitTest]
     steps:
       - uses: actions/checkout@v6
         with: {fetch-depth: 0}
-      - run: git checkout -q ${{ matrix.sha }}
+      - run: git checkout -q 14206c05
       - uses: actions/setup-java@v5
         with: {distribution: temurin, java-version: 17}
       - uses: gradle/actions/setup-gradle@v5
@@ -26,47 +24,52 @@ jobs:
           path: |
             .gradle
             app/build
-          key: probe-${{ github.run_id }}-${{ matrix.task }}-${{ matrix.sha }}
+          key: probe-${{ github.run_id }}
   measure:
     needs: seed
-    name: "${{ matrix.t.sha }} ${{ matrix.v }} ${{ matrix.task }}"
+    name: "M ${{ matrix.v }} ${{ matrix.rep }}"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 18
       matrix:
-        task: [testBrowserDebugUnitTest, compileSelfInstallDebugKotlin]
-        t:
-          - {sha: d28eaaf5, base: 2a274191}
-          - {sha: 20349da7, base: 14206c05}
-          - {sha: 5884499d, base: 20349da7}
-        v: [now, inc, inc-c1, inc-c1-inproc]
-    steps:
+        rep: [1, 2, 3, 4, 5]
+        v: [now, c1, c1-inproc, inc-c1, inc-c1-inproc]
+    steps: &steps
       - uses: actions/checkout@v6
         with: {fetch-depth: 0}
-      - name: Check out the real commit, plus a comment so no cached result matches it
-        run: |
-          git checkout -q ${{ matrix.t.sha }}
-          f=$(git show --name-only --format= HEAD -- app/src/main | grep '\.kt$' | head -1)
-          echo "// probe ${{ github.run_id }}" >> "$f"; echo "$f"
+      - run: |
+          git checkout -q 20349da7
+          echo "// probe ${{ github.run_id }}" >> app/src/main/kotlin/com/kafkasl/phonewhisper/ShareNotice.kt
       - uses: actions/setup-java@v5
         with: {distribution: temurin, java-version: 17}
       - uses: gradle/actions/setup-gradle@v5
         with: {cache-cleanup: never, cache-read-only: true}
       - name: Restore compiled
-        if: matrix.v != 'now'
+        if: startsWith(matrix.v, 'inc')
         uses: actions/cache/restore@v6
         with:
           path: |
             .gradle
             app/build
-          key: probe-${{ github.run_id }}-${{ matrix.task }}-${{ matrix.t.base }}
+          key: probe-${{ github.run_id }}
           fail-on-cache-miss: true
       - name: Build
         run: |
-          case "${{ matrix.v }}" in
-            now|inc) ./gradlew ${{ matrix.task }} --info > out.txt 2>&1 ;;
-            inc-c1) ./gradlew ${{ matrix.task }} --info "-Dorg.gradle.jvmargs=-Xmx3g -XX:TieredStopAtLevel=1" > out.txt 2>&1 ;;
-            *) ./gradlew ${{ matrix.task }} --info "-Dorg.gradle.jvmargs=-Xmx3g -XX:TieredStopAtLevel=1" -Pkotlin.compiler.execution.strategy=in-process > out.txt 2>&1 ;;
-          esac || { tail -60 out.txt; exit 1; }
-          grep -iE "incremental|> Task .*compile|BUILD|actionable|Compiled .* files|kotlin sources" out.txt | head -60
+          C1="-XX:TieredStopAtLevel=1"
+          a=(); case "${{ matrix.v }}" in *c1*) a+=("-Dorg.gradle.jvmargs=-Xmx3g $C1" "-Pkotlin.daemon.jvmargs=-Xmx3g $C1");; esac
+          case "${{ matrix.v }}" in *inproc) a+=(-Pkotlin.compiler.execution.strategy=in-process);; esac
+          case "${{ matrix.v }}" in rel*) t="testBrowserDebugUnitTest testSelfInstallDebugUnitTest assembleBrowserRelease assembleSelfInstallRelease";; *) t=testBrowserDebugUnitTest;; esac
+          case "${{ matrix.v }}" in *-cc) a+=(--configuration-cache);; esac
+          ./gradlew $t "${a[@]}" 2>&1 | tee out.txt | grep -E "compile.*Kotlin$|preBuild |BUILD|actionable|rror|roblem|minify" | while IFS= read -r l; do echo "$(date +%T) $l"; done
+          grep -q "BUILD SUCCESSFUL" out.txt
+          if ls app/build/outputs/apk/*/release/*.apk 2>/dev/null; then sha256sum app/build/outputs/apk/*/release/*.apk; fi
+          free -m
+  release:
+    name: "R ${{ matrix.v }} ${{ matrix.rep }}"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [1, 2]
+        v: [rel, rel-cc]
+    steps: *steps
