@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.TextView
+import androidx.core.content.IntentCompat
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
@@ -24,7 +25,8 @@ import kotlin.concurrent.thread
 
 /**
  * Isaac (2026-12-24): with Yiddish picked, a second file shared while the first was still going took
- * the first one's answer without asking. A local server stands in for both models.
+ * the first one's answer without asking. Files shared together come back as one text with a paragraph
+ * each; separate shares come back separately. A local server stands in for both models.
  */
 class ShareLanguageTest {
     private val test = InstrumentationRegistry.getInstrumentation()
@@ -113,6 +115,11 @@ class ShareLanguageTest {
             .putExtra(Intent.EXTRA_STREAM, Uri.fromFile(file)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
 
+    private fun shareTogether(vararg names: String): Intent = share(names[0]).setAction(Intent.ACTION_SEND_MULTIPLE)
+        .putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(names.map { n ->
+            IntentCompat.getParcelableExtra(share(n), Intent.EXTRA_STREAM, Uri::class.java)!!
+        }))
+
     private fun ActivityScenario<ShareActivity>.another(intent: Intent) =
         onActivity { test.callActivityOnNewIntent(it, intent) }
 
@@ -149,15 +156,14 @@ class ShareLanguageTest {
             s.another(share("two.wav"))
             assertEquals("the second share should ask too", QUESTION, s.message())
 
-            // The first file finishing must not close the open question.
+            // The first file comes back on its own, and that must not close the open question.
             cloudRelease.countDown()
-            Thread.sleep(1500)
+            until("the first file should be saved without waiting") { added().isNotEmpty() }
             assertEquals(QUESTION, s.message())
-            assertEquals(emptyList<String>(), added())
 
             s.press(AlertDialog.BUTTON_POSITIVE)
-            until("both files should be saved") { added().isNotEmpty() }
-            assertEquals(listOf("From the cloud model\n\nFrom the Yiddish model"), added())
+            until("the second file should be saved") { added().size == 2 }
+            assertEquals(listOf("From the Yiddish model", "From the cloud model"), added())
             assertEquals(1, paths.count { it == "/cloud" })
             assertEquals(1, paths.count { it == "/api/job" })
         }
@@ -182,8 +188,38 @@ class ShareLanguageTest {
             assertEquals("Are these recordings in Yiddish?", s.message())
             cloudRelease.countDown()
             s.press(AlertDialog.BUTTON_NEGATIVE)
-            until("both files should be saved") { added().isNotEmpty() }
-            assertEquals(listOf("From the cloud model\n\nFrom the cloud model"), added())
+            until("both files should be saved") { added().size == 2 }
+            assertEquals(listOf("From the cloud model", "From the cloud model"), added())
+        }
+    }
+
+    @Test fun filesSharedTogetherStayOneTextBesideASeparateShare() {
+        ActivityScenario.launch<ShareActivity>(shareTogether("one.wav", "two.wav")).use { s ->
+            assertEquals("Are these recordings in Yiddish?", s.message())
+            s.press(AlertDialog.BUTTON_NEGATIVE)
+            assertTrue(cloudArrived.await(15, TimeUnit.SECONDS))
+            s.another(share("three.wav"))
+            s.press(AlertDialog.BUTTON_POSITIVE)
+            // The later share is done first and doesn't wait for the ones before it.
+            until("the separate share should be saved") { added().isNotEmpty() }
+            assertEquals(listOf("From the Yiddish model"), added())
+            cloudRelease.countDown()
+            until("the files shared together should be saved") { added().size == 2 }
+            assertEquals("From the cloud model\n\nFrom the cloud model", added()[0])
+        }
+    }
+
+    @Test fun anUnreadableShareDoesNotStopTheOther() {
+        ActivityScenario.launch<ShareActivity>(share("one.wav")).use { s ->
+            s.press(AlertDialog.BUTTON_NEGATIVE)
+            assertTrue(cloudArrived.await(15, TimeUnit.SECONDS))
+            s.another(share("bad.wav", audio = false))
+            s.press(AlertDialog.BUTTON_NEGATIVE)
+            Thread.sleep(1500)
+            assertNotEquals(Lifecycle.State.DESTROYED, s.state)
+            cloudRelease.countDown()
+            until("the good file should be saved") { added().isNotEmpty() }
+            assertEquals(listOf("From the cloud model"), added())
         }
     }
 

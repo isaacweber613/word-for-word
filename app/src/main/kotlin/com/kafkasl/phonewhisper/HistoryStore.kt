@@ -110,8 +110,10 @@ object HistoryStore {
 
     /** Returns the new entry's time, which [update] uses to find it again. */
     fun add(ctx: Context, text: String, model: String, speakers: JSONObject? = null): Long = synchronized(lock) {
-        val time = System.currentTimeMillis()
+        var time = System.currentTimeMillis()
         val entries = read(ctx)
+        // The time is the entry's ID: two shares can finish in the same millisecond.
+        while (entries.any { it.time == time }) time++
         entries.add(0, Entry(time, text, model, speakers = speakers?.toString()))
         write(ctx, pruned(ctx, entries))
         time

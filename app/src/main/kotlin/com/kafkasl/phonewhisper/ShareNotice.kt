@@ -20,7 +20,6 @@ object ShareNotice {
     private const val RESULTS = "share_results"
     private const val PROGRESS_ID = 4101
     private const val PROBLEM_ID = 4102
-    private const val DONE_ID = 4103
 
     fun allowed(context: Context) = NotificationManagerCompat.from(context).areNotificationsEnabled()
 
@@ -57,10 +56,28 @@ object ShareNotice {
         post(context, PROBLEM_ID, n)
     }
 
+    /** One of several shares ended without a text; the others go on. False when notifications are off. */
+    fun ended(context: Context, message: String): Boolean {
+        if (!channels(context)) return false
+        val n = NotificationCompat.Builder(context, RESULTS)
+            .setSmallIcon(R.drawable.ic_mic)
+            .setContentTitle("Transcribing stopped")
+            .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            .setContentIntent(open(context))
+            .setAutoCancel(true)
+            .build()
+        post(context, id(System.currentTimeMillis()), n)
+        return true
+    }
+
+    /** Each result has its own notification: separate shares can finish together. */
+    private fun id(time: Long) = time.hashCode() or Int.MIN_VALUE
+
     /** Background writes cannot be verified. Offer a focused copy of this exact entry. */
     fun done(context: Context, text: String, took: String, entry: Long?, failed: Boolean) {
-        cancelProgress(context)
         if (!channels(context)) return
+        val id = id(entry ?: System.currentTimeMillis())
         val history = PendingIntent.getActivity(context, 0, Intent(context, HistoryActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val n = NotificationCompat.Builder(context, RESULTS)
@@ -73,13 +90,13 @@ object ShareNotice {
                 if (entry != null) {
                     val copy = Intent(context, HistoryActivity::class.java)
                         .putExtra(HistoryActivity.COPY_ENTRY, entry)
-                    addAction(0, "Copy", PendingIntent.getActivity(context, 1, copy,
+                    addAction(0, "Copy", PendingIntent.getActivity(context, id, copy,
                         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
                 }
             }
             .setAutoCancel(true)
             .build()
-        post(context, DONE_ID, n)
+        post(context, id, n)
     }
 
     fun cancelProgress(context: Context) {
