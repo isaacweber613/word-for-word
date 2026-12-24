@@ -42,7 +42,8 @@ import kotlin.concurrent.thread
  * another, so a batch of voice notes finishes in a few seconds. The Yiddish PC model still gets
  * one file at a time. The screen goes behind the app he came from while it works, and
  * [ShareNotice] shows a timer counting up and how far along it is; tapping it opens the progress
- * box, with Stop. That needs notifications
+ * box, with Stop. Isaac (2026-12-24): files shared while others are going join them, but the Yiddish
+ * question is asked for each share, so a batch can mix languages. That needs notifications
  * on and the accessibility service running (it keeps the app's process awake; a plain background
  * app can be frozen). Otherwise the progress box stays up, now with the timer.
  */
@@ -50,7 +51,9 @@ class ShareActivity : AppCompatActivity() {
     private enum class State { WAITING, DECODING, ACTIVE, DONE, SKIPPED, FAILED }
 
     /** One shared file: its own PCM file, pieces sent, text, and progress. State is changed on the main thread. */
-    private class Task(val index: Int, val uri: Uri) {
+    private class Task(val index: Int, val uri: Uri, val saidYiddish: Boolean) {
+        /** It goes to the Yiddish model. Turns off if the PC is off. */
+        @Volatile var yiddish = saidYiddish
         @Volatile var pcm: File? = null
         @Volatile var total = 0L
         @Volatile var done = 0L
@@ -67,14 +70,12 @@ class ShareActivity : AppCompatActivity() {
     private var dialog: android.app.Dialog? = null
     /** The label of the progress dialog while it is showing. */
     private var progress: TextView? = null
-    /** The shared files, in the order they were picked. */
-    private val files = ArrayList<Uri>()
-    /** One entry per shared file, in the same order as [files]. */
+    /** Shared files whose Yiddish question isn't answered yet. The batch doesn't finish while there are any. */
+    private val asking = ArrayList<Uri>()
+    /** One entry per shared file, in the order they were picked. */
     private val tasks = ArrayList<Task>()
     private var skipped = 0
     private var keepAudio = false
-    /** The rest of the files go to the Yiddish model. Turns off if the PC is off. */
-    @Volatile private var yiddish = false
     /** The person answered a question (Yiddish or not) before transcribing started. */
     private var answered = false
     private var submitted: android.app.Dialog? = null
@@ -114,19 +115,7 @@ class ShareActivity : AppCompatActivity() {
         // Opened from an old notification after the app restarted, or brought back after Android closed it.
         if (uris == null || savedInstanceState != null) { finish(); return }
         if (uris.isEmpty()) { failEnd(NOT_AUDIO); return }
-        files += uris
-        if (YiddishServer.enabled(prefs())) {
-            show(AlertDialog.Builder(this)
-                .setMessage(if (files.size > 1) "Are these recordings in Yiddish?" else "Is this recording in Yiddish?")
-                .setPositiveButton("Yiddish") { _, _ ->
-                    if (YiddishServer.needsConsent(prefs())) askYiddishConsent() else begin(yiddish = true, answered = true)
-                }
-                .setNegativeButton("Not Yiddish") { _, _ -> begin(yiddish = false, answered = true) }
-                // Isaac (2026-12-15): a way out without transcribing, only on this question.
-                .setNeutralButton("Cancel") { _, _ -> finish() })
-        } else {
-            begin(yiddish = false)
-        }
+        accept(uris)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -137,21 +126,12 @@ class ShareActivity : AppCompatActivity() {
             // (Isaac, 2026-12-15: "It's supposed to be just a notification").
             Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> {
                 val added = shared(intent) ?: return
-                files += added
-                if (startedAt > 0 && !stopping) {
-                    for (uri in added) tasks += Task(tasks.size, uri)
-                }
-                if (working && canHide()) {
-                    dialog?.dismiss()
-                    dialog = null
-                    progress = null
-                    showProgress()
-                } else {
-                    refresh()
-                }
-                if (startedAt > 0 && !stopping) {
-                    pump()
-                    refresh()
+                // The last share ended with a message that is still up: this one starts fresh.
+                if (stopping) reset()
+                when {
+                    added.isNotEmpty() -> accept(added)
+                    tasks.isEmpty() && asking.isEmpty() -> failEnd(NOT_AUDIO)
+                    else -> resume()
                 }
             }
             // The notification was tapped: show the progress box.
@@ -159,13 +139,63 @@ class ShareActivity : AppCompatActivity() {
         }
     }
 
+    /** Newly shared files: with Yiddish picked, asks about them first, also while others are going. */
+    private fun accept(uris: List<Uri>) {
+        if (YiddishServer.enabled(prefs())) {
+            asking += uris
+            ask()
+        } else {
+            begin(uris, yiddish = false)
+        }
+    }
+
+    private fun ask() {
+        show(AlertDialog.Builder(this)
+            .setMessage(if (asking.size > 1) "Are these recordings in Yiddish?" else "Is this recording in Yiddish?")
+            .setPositiveButton("Yiddish") { _, _ ->
+                if (YiddishServer.needsConsent(prefs())) askYiddishConsent() else answer(yiddish = true)
+            }
+            .setNegativeButton("Not Yiddish") { _, _ -> answer(yiddish = false) }
+            // Isaac (2026-12-15): a way out without transcribing, only on this question.
+            .setNeutralButton("Cancel") { _, _ -> dropAsked() }, ::dropAsked)
+    }
+
+    private fun answer(yiddish: Boolean) {
+        val uris = asking.toList()
+        asking.clear()
+        begin(uris, yiddish, answered = true)
+    }
+
+    /** Backing out of the question drops only the files it asked about. */
+    private fun dropAsked() {
+        asking.clear()
+        if (tasks.isEmpty()) finish() else resume()
+    }
+
+    /** Clears a share that ended with a message, so the next one can use this screen. */
+    private fun reset() {
+        ticker.removeCallbacksAndMessages(null)
+        for (task in tasks) {
+            task.pcm?.delete()
+            task.pcm = null
+        }
+        tasks.clear()
+        failed.clear()
+        failureShowing = false
+        suppressFailures = false
+        skipped = 0
+        notice = null
+        notified = null
+        startedAt = 0L
+        stopping = false
+        ShareNotice.cancelProgress(this)
+    }
+
     override fun onDestroy() {
         closed = true
         stopping = true
         ticker.removeCallbacksAndMessages(null)
-        // The subscribe sheet acts when it's dismissed; closing the screen shouldn't trigger that.
-        dialog?.setOnDismissListener(null)
-        dialog?.dismiss()
+        dismissDialog()
         for (task in tasks) {
             task.pcm?.delete()
             task.pcm = null
@@ -195,19 +225,23 @@ class ShareActivity : AppCompatActivity() {
             .setMessage(YiddishServer.DISCLOSURE)
             .setPositiveButton("Agree") { _, _ ->
                 prefs().edit().putBoolean(YiddishServer.CONSENT, true).apply()
-                begin(yiddish = true, answered = true)
+                answer(yiddish = true)
             }
-            .setNegativeButton("No thanks") { _, _ -> begin(yiddish = false, answered = true) })
+            .setNegativeButton("No thanks") { _, _ -> answer(yiddish = false) }, ::dropAsked)
     }
 
     /**
+     * Adds [uris] to the batch and starts it, or carries on if it's already going.
      * Android 13+ asks once for notifications, so the work can go on behind other apps. [answered]:
      * started from a question, which then shows "Submitted" briefly instead of sliding away.
      */
-    private fun begin(yiddish: Boolean, answered: Boolean = false) {
-        this.yiddish = yiddish
+    private fun begin(uris: List<Uri>, yiddish: Boolean, answered: Boolean = false) {
+        for (uri in uris) tasks += Task(tasks.size, uri, yiddish)
+        suppressFailures = false
         this.answered = answered
-        if (Build.VERSION.SDK_INT >= 33 && WhisperAccessibilityService.instance != null &&
+        if (startedAt > 0) {
+            resume(answered)
+        } else if (Build.VERSION.SDK_INT >= 33 && WhisperAccessibilityService.instance != null &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
@@ -216,26 +250,41 @@ class ShareActivity : AppCompatActivity() {
     }
 
     private fun start() {
+        if (startedAt > 0) return
         keepAudio = HistoryStore.alwaysSaveAudio(this)
         startedAt = System.currentTimeMillis()
         startedUptime = SystemClock.elapsedRealtime()
-        if (tasks.isEmpty()) for (i in files.indices) tasks += Task(i, files[i])
         ticker.post(tick)
-        if (answered && canHide()) confirm() else showProgress()
+        if (answered && canHide() && asking.isEmpty()) confirm() else showProgress()
         pump()
+    }
+
+    /** Carries on with a batch that's going, after more files were shared or the question about them was closed. */
+    private fun resume(answered: Boolean = false) {
+        if (stopping || startedAt == 0L) return
+        // Finishes here if everything was done while the question was open.
+        checkFinished()
+        if (stopping || asking.isNotEmpty()) return
+        // A failure that came up behind the question, or that the question replaced.
+        if (failed.isNotEmpty()) { showFailure(); return }
+        if (canHide()) {
+            dismissDialog()
+            dialog = null
+            progress = null
+        }
+        if (answered && canHide()) confirm() else showProgress()
+        refresh()
     }
 
     private fun canHide() = ShareNotice.allowed(this) && WhisperAccessibilityService.instance != null
 
-    /** Starts waiting files: all at once for the cloud model, one at a time for the Yiddish PC model. */
+    /** Starts waiting files: all at once for the cloud model, one at a time for the Yiddish PC model, side by side. */
     private fun pump() {
         if (stopping || closed || failureShowing || suppressFailures || startedAt == 0L) return
-        if (yiddish) {
-            if (tasks.none { it.state == State.DECODING || it.state == State.ACTIVE }) {
-                tasks.firstOrNull { it.state == State.WAITING }?.let { startTask(it) }
-            }
-        } else {
-            for (task in tasks.toList()) if (task.state == State.WAITING) startTask(task)
+        for (task in tasks.toList()) if (!task.yiddish && task.state == State.WAITING) startTask(task)
+        val yiddish = tasks.filter { it.yiddish }
+        if (yiddish.none { it.state == State.DECODING || it.state == State.ACTIVE }) {
+            yiddish.firstOrNull { it.state == State.WAITING }?.let { startTask(it) }
         }
     }
 
@@ -279,7 +328,7 @@ class ShareActivity : AppCompatActivity() {
     }
 
     private fun onDecoded(task: Task) {
-        if (stopping || closed) {
+        if (stopping || closed || task !in tasks) {
             task.pcm?.delete()
             task.pcm = null
             return
@@ -292,9 +341,9 @@ class ShareActivity : AppCompatActivity() {
 
     /** One unreadable file among several is skipped and named at the end; a lone one is an error. */
     private fun onDecodeFailed(task: Task) {
-        if (stopping) return
+        if (stopping || task !in tasks) return
         task.state = State.SKIPPED
-        if (tasks.size > 1) {
+        if (tasks.size > 1 || asking.isNotEmpty()) {
             skipped++
             checkFinished()
         } else {
@@ -324,7 +373,7 @@ class ShareActivity : AppCompatActivity() {
                     Log.w(TAG, "Couldn't read the next piece", e)
                     null
                 }
-                if (piece == null) ui { if (!stopping) failEnd(NOT_AUDIO) } else transmit(task, piece)
+                if (piece == null) ui { onDecodeFailed(task) } else transmit(task, piece)
             }
         } catch (e: RejectedExecutionException) {}
     }
@@ -333,7 +382,7 @@ class ShareActivity : AppCompatActivity() {
     private fun transmit(task: Task, piece: ByteArray) {
         if (closed || stopping) return
         val wav = WavWriter.encode(piece)
-        if (!yiddish) sendCloud(task, piece, wav)
+        if (!task.yiddish) sendCloud(task, piece, wav)
         else sendYiddish(task, piece, wav)
     }
 
@@ -348,7 +397,15 @@ class ShareActivity : AppCompatActivity() {
 
     private fun sendCloud(task: Task, piece: ByteArray, wav: ByteArray) {
         if (closed || stopping) return
-        if (!CloudTranscription.ready(this)) { ui { if (!stopping) failEnd(CloudTranscription.NO_KEY) }; return }
+        if (!CloudTranscription.ready(this)) {
+            ui {
+                if (stopping || task !in tasks) return@ui
+                // Without a key only the cloud files are stuck: Yiddish ones and finished text carry on.
+                if (asking.isNotEmpty() || tasks.any { it.yiddish || it.texts.isNotEmpty() }) addFailure(task, piece, CloudTranscription.NO_KEY)
+                else failEnd(CloudTranscription.NO_KEY)
+            }
+            return
+        }
         CloudTranscription.run(applicationContext, wav) { o ->
             ui {
                 if (stopping) return@ui
@@ -393,7 +450,7 @@ class ShareActivity : AppCompatActivity() {
                     "seconds" to seconds, "backup_model" to false, "free_minutes" to false))
                 pieceDone(task, piece.size, result.text, "yiddish-pc", if (speakersOn) Speakers.parse(result.job) else null)
             } else if (YiddishServer.isOff(result)) {
-                yiddish = false
+                for (t in tasks) t.yiddish = false
                 notice = YiddishServer.OFF_NOTICE
                 // Send this piece with the cloud model too; the remaining files now go all at once.
                 try {
@@ -422,7 +479,8 @@ class ShareActivity : AppCompatActivity() {
         }
         task.state = State.FAILED
         failed += FailedPiece(task, piece, message)
-        if (!failureShowing) showFailure()
+        // While the question about newly shared files is open, the failure waits for its answer (resume).
+        if (!failureShowing && asking.isEmpty()) showFailure()
     }
 
     /**
@@ -520,7 +578,7 @@ class ShareActivity : AppCompatActivity() {
     private fun checkFinished() {
         if (stopping) return
         pump()
-        if (failureShowing) return
+        if (failureShowing || asking.isNotEmpty()) return
         if (tasks.isNotEmpty() && tasks.all { it.state == State.DONE || it.state == State.SKIPPED }) finishWith()
     }
 
@@ -554,8 +612,13 @@ class ShareActivity : AppCompatActivity() {
             task.pcm = null
             if (keepAudio && task.done > 0 && HistoryStore.alwaysSaveAudio(this)) sources += file else file.delete()
         }
-        // Signed in to the website: the text (with its speaker labels, as History shows it) goes to its history too.
-        if (typedYiddish) WebAccount.save(this, text, tasks.sumOf { it.done } / 32000.0)
+        // Signed in to the website: the Yiddish files' text (with its speaker labels, as History shows it) goes to its history too.
+        if (typedYiddish) {
+            val said = tasks.sortedBy { it.index }.filter { it.saidYiddish && it.texts.isNotEmpty() }
+            val saidText = labels?.let { Speakers.Labels(said.map { t -> t.turns.toList() }, it.prints, it.names).text() }
+                ?: said.joinToString("\n\n") { it.texts.joinToString(" ") }
+            WebAccount.save(this, saidText, tasks.filter { it.saidYiddish }.sumOf { it.done } / 32000.0)
+        }
         val entry = try {
             HistoryStore.add(this, text, model, labels?.toJson())
         } catch (e: Exception) {
@@ -612,7 +675,7 @@ class ShareActivity : AppCompatActivity() {
         working = false
         if (startedAt > 0 && !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) ShareNotice.problem(this, message)
         if (retry != null && SubscribeSheet.offers(message)) {
-            dialog?.dismiss()
+            dismissDialog()
             progress = null
             dialog = SubscribeSheet.show(this, message == FreeMinutes.OUT_HOURS, null) { bought -> if (bought) retry() else close() }
             return
@@ -626,9 +689,9 @@ class ShareActivity : AppCompatActivity() {
     private fun label(): String {
         val total = tasks.sumOf { it.total }
         val at = tasks.sumOf { it.at }
-        val count = if (files.size > 1) {
+        val count = if (tasks.size > 1) {
             val done = tasks.count { it.state == State.DONE || it.state == State.SKIPPED }
-            " ${minOf(done + 1, files.size)} of ${files.size}"
+            " ${minOf(done + 1, tasks.size)} of ${tasks.size}"
         } else ""
         return if (at > 0 && total > 0) "Transcribing$count, ${at * 100 / total}%" else "Transcribing$count..."
     }
@@ -663,7 +726,8 @@ class ShareActivity : AppCompatActivity() {
      */
     private fun showProgress(box: Boolean = false) {
         working = true
-        if (progress != null) { refresh(); return }
+        // The question about newly shared files stays up; answering it comes back here.
+        if (progress != null || asking.isNotEmpty()) { refresh(); return }
         if (!box && canHide()) {
             // "Submitted" fades out and goes behind on its own.
             if (dialog != null && dialog === submitted) { refresh(); return }
@@ -721,9 +785,15 @@ class ShareActivity : AppCompatActivity() {
         refresh()
     }
 
-    /** One dialog at a time. Backing out of a question closes the screen and drops the result. */
-    private fun show(builder: AlertDialog.Builder, onCancel: () -> Unit = { finish() }) {
+    /** The subscribe sheet acts when it's dismissed; replacing it or closing the screen shouldn't trigger that. */
+    private fun dismissDialog() {
+        dialog?.setOnDismissListener(null)
         dialog?.dismiss()
+    }
+
+    /** One dialog at a time. */
+    private fun show(builder: AlertDialog.Builder, onCancel: () -> Unit) {
+        dismissDialog()
         progress = null
         dialog = builder.setOnCancelListener { onCancel() }.create().apply {
             setCanceledOnTouchOutside(false)

@@ -40,6 +40,7 @@
 │               ├── AmrShareTest.kt                # AMR-NB/WB & binary-attachment share decode tests
 │               ├── InstantTextBench.kt            # Release-to-text & upload-byte latency benchmark against fake server
 │               ├── ShareBatchTest.kt              # Parallel 13-file shared cloud batch & Recents replay test
+│               ├── ShareLanguageTest.kt           # Each share gets its own language answer, also while others are going
 │               ├── ShareRecentsTest.kt            # Verifies Recents replay suppression & autoRemoveFromRecents cleanup
 │               ├── SharedHistoryTest.kt           # Shared audio retention & History attachment test
 │               ├── TranscriptClipboardTest.kt     # Focused/unfocused clipboard verification instrumentation test

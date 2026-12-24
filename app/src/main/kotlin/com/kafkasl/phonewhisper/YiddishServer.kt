@@ -28,7 +28,8 @@ import kotlin.concurrent.thread
  * ([available]); without one, Yiddish is a normal language for the cloud model there.
  */
 object YiddishServer {
-    private const val BASE = "https://yiddishtry.ynbsd6242.workers.dev"
+    /** Tests point it at a local server. */
+    internal var base = "https://yiddishtry.ynbsd6242.workers.dev"
     // The Worker's password for its try-it page; it gates the PC model and the saved takes.
     private const val PASSWORD = "4837"
 
@@ -83,7 +84,7 @@ object YiddishServer {
 
     fun warm(context: Context) {
         val request = FreeMinutes.identify(Request.Builder(), context)
-            .url("$BASE/api/warm")
+            .url("$base/api/warm")
             .header("x-client", "app")
             .post(ByteArray(0).toRequestBody(null))
             .build()
@@ -108,7 +109,7 @@ object YiddishServer {
                    callback: (TranscriberClient.Result) -> Unit) {
         fun send(retried: Boolean) {
             val request = FreeMinutes.identify(Request.Builder(), context)
-                .url("$BASE/api/transcribe")
+                .url("$base/api/transcribe")
                 .header("x-password", PASSWORD)
                 .header("x-client", source)
                 .header("x-app-version", appVersion)
@@ -161,7 +162,7 @@ object YiddishServer {
                       fileSeconds: Double, speakers: Boolean = false, progress: (Double) -> Unit): TranscriberClient.Result {
         FreeMinutes.register(context)
         fun start() = FreeMinutes.identify(Request.Builder(), context)
-            .url("$BASE/api/job")
+            .url("$base/api/job")
             .header("x-password", PASSWORD)
             .header("x-client", source)
             .header("x-app-version", appVersion)
@@ -190,7 +191,7 @@ object YiddishServer {
         while (true) {
             Thread.sleep(wait)
             val ask = Request.Builder()
-                .url("$BASE/api/job/status")
+                .url("$base/api/job/status")
                 .header("x-password", PASSWORD)
                 .post(JSONObject().put("job", job).toString().toRequestBody("application/json".toMediaType()))
                 .build()
