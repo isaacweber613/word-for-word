@@ -23,6 +23,15 @@ class TranscriptClipboardUnitTest {
             TranscriptClipboard.write(text, true, { throw SecurityException() }) { text })
     }
 
+    @Test fun saysTheLockIsWhyNothingCameBackAndKeepsTheFirstCopy() {
+        var attempts = 0
+        assertEquals(TranscriptClipboard.Result.LOCKED,
+            TranscriptClipboard.write(text, true, { attempts++ }, { true }) { null })
+        assertEquals(1, attempts)
+        // A copy that reads back fine is fine, whatever the lock says.
+        assertEquals(TranscriptClipboard.Result.VERIFIED, TranscriptClipboard.write(text, true, {}, { true }) { text })
+    }
+
     @Test fun backgroundCopyDoesNotReadOrOverwriteAnotherCopyLater() {
         var attempts = 0
         assertEquals(TranscriptClipboard.Result.UNVERIFIED,

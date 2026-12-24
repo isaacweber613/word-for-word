@@ -150,6 +150,15 @@ class HistoryActivity : AppCompatActivity() {
         })
     }
 
+    override fun onStart() {
+        super.onStart()
+        // Back from the lock screen (blockedByLock): copy again once this screen has focus.
+        if (intent.hasExtra(COPY_AFTER_UNLOCK)) {
+            intent.putExtra(COPY_ENTRY, intent.getLongExtra(COPY_AFTER_UNLOCK, -1))
+            intent.removeExtra(COPY_AFTER_UNLOCK)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         render()
@@ -168,10 +177,14 @@ class HistoryActivity : AppCompatActivity() {
     private fun copyTranscript(entry: HistoryStore.Entry) {
         val text = entry.text
         if (text.isEmpty()) return
-        if (TranscriptClipboard.copy(this, text, hasWindowFocus()) == TranscriptClipboard.Result.VERIFIED) {
-            // Android 13+ shows a clipboard preview itself.
-            if (android.os.Build.VERSION.SDK_INT < 33) Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
-            return
+        when (TranscriptClipboard.copy(this, text, hasWindowFocus())) {
+            TranscriptClipboard.Result.VERIFIED -> {
+                // Android 13+ shows a clipboard preview itself.
+                if (android.os.Build.VERSION.SDK_INT < 33) Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+                return
+            }
+            TranscriptClipboard.Result.LOCKED -> return blockedByLock(entry)
+            else -> {}
         }
         android.app.AlertDialog.Builder(this)
             .setTitle("Couldn’t confirm the copy")
@@ -180,16 +193,36 @@ class HistoryActivity : AppCompatActivity() {
                 // The dialog owns focus until it closes. Verify once History has it back.
                 intent.putExtra(COPY_ENTRY, entry.time)
             }
-            .setNeutralButton("Share text") { _, _ ->
-                try {
-                    startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND)
-                        .setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), null))
-                } catch (_: Exception) {
-                    Toast.makeText(this, "Couldn’t share this text. Use Export history.", Toast.LENGTH_LONG).show()
-                }
-            }
+            .setNeutralButton("Share text") { _, _ -> shareText(text) }
             .setNegativeButton("Close", null)
             .show()
+    }
+
+    /** Android still thinks the phone is locked ([TranscriptClipboard.Result.LOCKED]). Only the lock screen clears that. */
+    private fun blockedByLock(entry: HistoryStore.Entry) {
+        val service = WhisperAccessibilityService.instance.takeIf { android.os.Build.VERSION.SDK_INT >= 28 }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Android is blocking paste")
+            .setMessage("Your text is copied, but your phone still thinks it’s locked, so no app can paste it. " +
+                "Lock the phone and unlock it again to fix this.")
+            .setNeutralButton("Share text") { _, _ -> shareText(entry.text) }
+            .setNegativeButton("Close", null)
+            .apply {
+                if (service != null) setPositiveButton("Lock phone") { _, _ ->
+                    intent.putExtra(COPY_AFTER_UNLOCK, entry.time)
+                    service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
+                }
+            }
+            .show()
+    }
+
+    private fun shareText(text: String) {
+        try {
+            startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND)
+                .setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), null))
+        } catch (_: Exception) {
+            Toast.makeText(this, "Couldn’t share this text. Use Export history.", Toast.LENGTH_LONG).show()
+        }
     }
 
     override fun onPause() {
@@ -489,6 +522,7 @@ class HistoryActivity : AppCompatActivity() {
 
     companion object {
         internal const val COPY_ENTRY = "copy_history_entry"
+        private const val COPY_AFTER_UNLOCK = "copy_after_unlock"
         /** How many lines a History entry shows before it is opened (Isaac, 2026-12-13). */
         private const val COLLAPSED_LINES = 4
     }

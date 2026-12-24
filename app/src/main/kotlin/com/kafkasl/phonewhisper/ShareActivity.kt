@@ -670,6 +670,7 @@ class ShareActivity : AppCompatActivity() {
         // Android 13 and newer show their own "copied" preview.
         val message = when {
             entry == null -> "Couldn’t save to History"
+            copy == TranscriptClipboard.Result.LOCKED -> "Your phone still thinks it’s locked, so nothing can be pasted. Lock and unlock it."
             copy == TranscriptClipboard.Result.FAILED -> "Couldn’t confirm the copy. Tap the text in History to retry."
             share.notice != null -> share.notice
             copy == TranscriptClipboard.Result.VERIFIED && Build.VERSION.SDK_INT < 33 -> "Copied to clipboard"
@@ -679,7 +680,11 @@ class ShareActivity : AppCompatActivity() {
         // Done while he was in another app, or while this screen is busy with another share: the notification
         // says so, and opens History.
         if (asking.isNotEmpty() || shares.isNotEmpty() || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-            ShareNotice.done(this, text, clock(share.startedUptime), entry, copy == TranscriptClipboard.Result.FAILED)
+            ShareNotice.done(this, text, clock(share.startedUptime), entry, when (copy) {
+                TranscriptClipboard.Result.LOCKED -> "Lock and unlock to paste"
+                TranscriptClipboard.Result.FAILED -> "Couldn’t copy"
+                else -> null
+            })
         }
         // The timer goes on from the oldest share left.
         notified = null

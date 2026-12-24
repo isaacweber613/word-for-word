@@ -75,14 +75,14 @@ object ShareNotice {
     private fun id(time: Long) = time.hashCode() or Int.MIN_VALUE
 
     /** Background writes cannot be verified. Offer a focused copy of this exact entry. */
-    fun done(context: Context, text: String, took: String, entry: Long?, failed: Boolean) {
+    fun done(context: Context, text: String, took: String, entry: Long?, problem: String?) {
         if (!channels(context)) return
         val id = id(entry ?: System.currentTimeMillis())
         val history = PendingIntent.getActivity(context, 0, Intent(context, HistoryActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val n = NotificationCompat.Builder(context, RESULTS)
             .setSmallIcon(R.drawable.ic_mic)
-            .setContentTitle(if (failed) "Transcribed in $took. Couldn’t copy" else "Transcribed in $took")
+            .setContentTitle("Transcribed in $took" + (problem?.let { ". $it" } ?: ""))
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text.take(1000)))
             .setContentIntent(history)
