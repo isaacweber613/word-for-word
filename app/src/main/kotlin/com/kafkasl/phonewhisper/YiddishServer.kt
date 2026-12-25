@@ -120,7 +120,12 @@ object YiddishServer {
                 override fun onFailure(call: Call, e: IOException) = callback(offline(e))
 
                 override fun onResponse(call: Call, response: Response) {
-                    val body = response.body?.string() ?: ""
+                    // Once the answer has begun, OkHttp reports a dropped connection only here. Without a callback the mic
+                    // button would wait for good. The model is not off, so the take is kept for Try again.
+                    val body = try { response.use { it.body.string() } } catch (_: IOException) {
+                        return callback(TranscriberClient.Result(null,
+                            "The connection dropped before your words arrived. Try again.", response.code))
+                    }
                     val json = try { JSONObject(body) } catch (_: Exception) { null }
                     val code = json?.optString("code").orEmpty()
                     when {
