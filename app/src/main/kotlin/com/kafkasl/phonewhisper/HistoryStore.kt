@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import androidx.lifecycle.MutableLiveData
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
 
@@ -26,6 +27,7 @@ object HistoryStore {
     const val ALWAYS_SAVE_AUDIO = "always_save_audio"
     private const val TAG = "PhoneWhisper"
     private const val FILE = "history.json"
+    private const val ASIDE = "history-unreadable-"
     private const val DAY_MS = 24L * 60 * 60 * 1000
     private val lock = Any()
 
@@ -37,17 +39,34 @@ object HistoryStore {
     private fun keepForever(ctx: Context) = prefs(ctx).getBoolean("keep_history_forever", false)
     fun alwaysSaveAudio(ctx: Context) = prefs(ctx).getBoolean(ALWAYS_SAVE_AUDIO, false)
 
-    private fun read(ctx: Context): MutableList<Entry> = try {
-        val arr = JSONArray(file(ctx).takeIf { it.exists() }?.readText() ?: "[]")
-        MutableList(arr.length()) { i ->
-            val o = arr.getJSONObject(i)
-            Entry(o.getLong("time"), o.getString("text"), o.optString("model"),
-                o.optString("audio").ifEmpty { null }, o.optString("error").ifEmpty { null },
-                o.optJSONObject("speakers")?.toString())
+    /**
+     * What History holds. An unreadable file must never pass for an empty History, because the next [write] would
+     * replace every entry in it. When the storage can't read the file now, this throws and the file stays as it is.
+     * A file that isn't valid History is put aside under another name, and a new History starts.
+     */
+    private fun read(ctx: Context): MutableList<Entry> {
+        val file = file(ctx)
+        if (!file.exists()) return mutableListOf()
+        val json = file.readText()
+        return try {
+            val arr = JSONArray(json)
+            MutableList(arr.length()) { i ->
+                val o = arr.getJSONObject(i)
+                Entry(o.getLong("time"), o.getString("text"), o.optString("model"),
+                    o.optString("audio").ifEmpty { null }, o.optString("error").ifEmpty { null },
+                    o.optJSONObject("speakers")?.toString())
+            }
+        } catch (e: JSONException) {
+            Log.w(TAG, "History isn't readable; keeping its file aside", e)
+            var time = System.currentTimeMillis()
+            while (File(ctx.filesDir, "$ASIDE$time.json").exists()) time++
+            check(file.renameTo(File(ctx.filesDir, "$ASIDE$time.json"))) { "Couldn't put the unreadable history aside" }
+            mutableListOf()
         }
-    } catch (e: Exception) {
-        mutableListOf()
     }
+
+    /** Files [read] put aside. */
+    private fun aside(ctx: Context) = ctx.filesDir.listFiles { f -> f.name.startsWith(ASIDE) }.orEmpty()
 
     private fun write(ctx: Context, entries: List<Entry>) {
         val arr = JSONArray()
@@ -70,6 +89,11 @@ object HistoryStore {
         val cutoff = System.currentTimeMillis() - DAY_MS
         val (kept, old) = entries.partition { it.time >= cutoff }
         old.forEach { deleteAudio(ctx, it) }
+        // A file put aside holds nothing newer than itself. Its recordings go with it.
+        for (gone in aside(ctx)) if (gone.lastModified() < cutoff && gone.delete()) {
+            val used = kept.mapNotNull { it.audio }.toSet()
+            audioDir(ctx).listFiles().orEmpty().forEach { if (it.lastModified() < cutoff && it.name !in used) it.delete() }
+        }
         return kept
     }
 
@@ -201,7 +225,10 @@ object HistoryStore {
     }
 
     fun all(ctx: Context): List<Entry> = synchronized(lock) {
-        val entries = read(ctx)
+        val entries = try { read(ctx) } catch (e: Exception) {
+            Log.w(TAG, "Couldn't read history", e)
+            return@synchronized emptyList()
+        }
         val kept = pruned(ctx, entries)
         // Showing History must work with the storage full too; the next change writes it.
         if (kept.size != entries.size) try { write(ctx, kept) } catch (e: Exception) { Log.w(TAG, "Couldn't save history", e) }
@@ -209,9 +236,15 @@ object HistoryStore {
     }
 
     fun delete(ctx: Context, entry: Entry) = synchronized(lock) {
+        val left = read(ctx).filterNot { it.time == entry.time }
         deleteAudio(ctx, entry)
-        write(ctx, read(ctx).filterNot { it.time == entry.time })
+        write(ctx, left)
     }
 
-    fun clear(ctx: Context) = synchronized(lock) { file(ctx).delete(); audioDir(ctx).deleteRecursively(); Unit }
+    fun clear(ctx: Context) = synchronized(lock) {
+        file(ctx).delete()
+        aside(ctx).forEach { it.delete() }
+        audioDir(ctx).deleteRecursively()
+        Unit
+    }
 }
