@@ -15,17 +15,21 @@ import com.posthog.android.PostHogAndroidConfig
 object Analytics {
     private const val PREF = "analytics"
     private var ready = false
+    /** Tests start PostHog without Android. */
+    internal var setup: (Application, PostHogAndroidConfig) -> Unit = { app, config -> PostHogAndroid.setup(app, config) }
 
+    /** With the switch off PostHog isn't started at all, so it can't send anything. */
     fun init(app: Application) {
-        if (BuildConfig.POSTHOG_KEY.isEmpty() || ready) return
+        if (BuildConfig.POSTHOG_KEY.isEmpty() || ready || !enabled(app)) return
         val config = PostHogAndroidConfig(apiKey = BuildConfig.POSTHOG_KEY, host = BuildConfig.POSTHOG_HOST).apply {
-            optOut = !enabled(app)
             sessionReplay = false
             // On by default, it sends every opened link's full address as "Deep Link Opened", and an
             // access link carries the person's access code (Access.LINK), which then works for anyone.
             captureDeepLinks = false
         }
-        PostHogAndroid.setup(app, config)
+        setup(app, config)
+        // PostHog keeps its own copy of the switch, which can still say off from before.
+        if (PostHog.isOptOut()) PostHog.optIn()
         // Which of the three builds (browser, selfInstall, play) and whether it's a test build.
         PostHog.register("flavor", BuildConfig.FLAVOR)
         PostHog.register("debug_build", BuildConfig.DEBUG)
@@ -38,8 +42,14 @@ object Analytics {
         // Record the switch-off itself, so the counts show how many people turn it off.
         if (!on) track("analytics_turned_off")
         prefs(context).edit().putBoolean(PREF, on).apply()
-        if (!ready) return
-        if (on) PostHog.optIn() else PostHog.optOut()
+        followSwitch(context)
+    }
+
+    /** Makes PostHog do what the saved switch says, also when an import changed it ([SettingsBackup.restore]). */
+    fun followSwitch(context: Context) {
+        if (!enabled(context)) { if (ready) PostHog.optOut() }
+        else if (ready) PostHog.optIn()
+        else init(context.applicationContext as Application)
     }
 
     fun track(event: String, properties: Map<String, Any> = emptyMap()) {
