@@ -99,7 +99,7 @@ sequenceDiagram
         Worker->>Worker: ctx.waitUntil(store.settle(hold, planSeconds))
         Worker-->>Client: 200 JSON + X-Model + X-Worker-*/X-OpenRouter-* timing headers
         par Async settlement
-            Worker->>D1: Reconcile charged - held & mark recording_holds settled (kept RECORDING_REUSE_MS if named)
+            Worker->>D1: Reconcile charged - held & mark recording_holds settled (kept while a retry may come, if named)
         end
         Client-->>Svc: Outcome(text, model)
         Svc->>Svc: Save to HistoryStore (single-thread executor)
@@ -164,7 +164,7 @@ All 12 tables live in D1 database `word-for-word`:
 | `grants` | `id` (`UNIQUE(code)`, `UNIQUE(lower(who))`, `UNIQUE(device)`) | Access-link grants (12-char alphanumeric `code`) and Failed-checks device-specific grants (`device` set). `seconds = NULL` means unlimited. |
 | `grant_usage` | `(grant_id, month)` | Monthly UTC plan seconds consumed across all phones using a grant. |
 | `yiddish_takes` | `take` (idx: `job`, `(device, state)`) | Upfront hold & settlement ledger for Yiddish takes (`held`, `charged`, `released`, `expired`, `refunded`). Expires after `TAKE_RUNS_MS` (210 s). |
-| `recording_holds` | `id` (idx: `(device, state)`, `UNIQUE(device, recording)`) | Upfront hold & settlement ledger for OpenRouter recordings (`held`, `settled`, `expired`). `recording` (`X-Recording-Id`) + `settled_at` ensure streaming uploads, buffered retries, and backups hold and count once (`Store.claim`/`claimed`, kept `RECORDING_REUSE_MS` after settlement). Expires after `RECORDING_RUNS_MS` (100 s). |
+| `recording_holds` | `id` (idx: `(device, state)`, `UNIQUE(device, recording)`) | Upfront hold & settlement ledger for OpenRouter recordings (`held`, `settled`, `expired`). `recording` (`X-Recording-Id`) + `settled_at` ensure streaming uploads, buffered retries, and backups hold and count once (`Store.claim`/`claimed`, kept at least `RECORDING_REUSE_MS` after settlement; `Store.forget` never deletes the recording being sent, nor any while the app sends `X-Recording-Waiting`). Expires after `RECORDING_RUNS_MS` (100 s). |
 | `failed_checks` | `device` | Telemetry of Play Integrity failures (`model`, `android`, `app_version`, `reason`, `first_seen`, `last_seen`, `count`). Deleted when device later passes (unless granted hours). |
 
 ### 4.2 On-Device Storage (Android Private App Directory)

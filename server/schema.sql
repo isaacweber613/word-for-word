@@ -117,8 +117,9 @@ CREATE INDEX IF NOT EXISTS yiddish_takes_device ON yiddish_takes (device, state)
 
 -- Each recording's hold while it is at OpenRouter (review, 2026-11-25), under a random id: before the recording is sent,
 -- held plan seconds are added to bucket's counter (as in yiddish_takes). Once OpenRouter has answered, charged (what it
--- measured, or 0 when no model typed it) replaces held. state: held, settled (counted; kept for RECORDING_REUSE_MS when
--- the phone named the recording, so sending it again counts once, then deleted), or expired (held longer than any request
+-- measured, or 0 when no model typed it) replaces held. state: held, settled (counted; kept for at
+-- least RECORDING_REUSE_MS, and while the phone can still try it again, when the phone named the recording, so sending it
+-- again counts once, then deleted), or expired (held longer than any request
 -- can run, the app's 70 s wait and Cloudflare's 30 s after the phone hangs up: held given back on the phone's next request,
 -- and charged all of it if the answer still comes). Added 2026-11-25: run this CREATE TABLE and its index on the live D1
 -- before the deploy. Without the table, recordings are held and counted as before.

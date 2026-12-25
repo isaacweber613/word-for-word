@@ -70,8 +70,8 @@
 
 import { decodeIntegrity, PACKAGE, productState, verify, VOIDED_WINDOW_MS, voidedPurchases, type IntegrityPayload,
   type Verified } from "./google";
-import { d1Store, noTable, usagePeriod, type Account, type Bucket, type Grant, type Claim, type ModelChoice, type StaleBefore,
-  type Store, type Sub } from "./store";
+import { d1Store, noTable, RECORDING_REUSE_MS, usagePeriod, type Account, type Bucket, type Grant, type Claim, type ModelChoice,
+  type StaleBefore, type Store, type Sub } from "./store";
 
 export interface Env {
   DB: D1Database;
@@ -718,10 +718,19 @@ export async function handle(request: Request, env: Env, store: Store, now = new
       await takeBackRefunds(account, env, store, device, now.getTime(), fetcher, later);
     }
   }
+  // The rows of old recordings go after the answer, when the app is opened or sends another recording. Only a retry still
+  // needs one, however late the person taps Try again: so never the recording this call sends, and none while the app
+  // says one is still waiting.
+  const forgetOld = async (sending: string | null) => {
+    if (!device || request.headers.get("X-Recording-Waiting")) return;
+    await later(store.forget(device, staleBefore(now).recordings - RECORDING_REUSE_MS, sending)
+      .catch((e) => console.error("Deleting old recording rows failed:", e)));
+  };
   const pickFor = (a: Account) => choices(a, now.getTime(), free, grantOnly)[0] ?? null;
 
   if (url.pathname === "/v1/usage" && request.method === "GET") {
     if (!device || !account) return error(400, "Missing device ID.");
+    await forgetOld(null);
     const a = account, g = a.grant;
     return Response.json({ used_seconds: a.freeUsed, free_seconds: free, month,
       subscribed: subscribed(a.sub, now.getTime()), out: !pickFor(a),
@@ -815,6 +824,7 @@ export async function handle(request: Request, env: Env, store: Store, now = new
   }
   // A retry may have used the last second, leaving no bucket to reserve from.
   if (!claim && recording) claim = await store.claimed(device, recording);
+  await forgetOld(recording);
   if (!claim) return outOfTime(a, now.getTime(), free);
   const settling = claim.kind === "settled" ? null : claim.hold;
   const bucket = settling?.bucket ?? options[0]?.bucket ?? "free";

@@ -85,9 +85,11 @@ export const noTable = (e: unknown) => /no such table/i.test(String((e as Error 
 export const noColumn = (e: unknown) => /no such column/i.test(String((e as Error | null)?.message ?? e));
 
 /**
- * How long a settled recording's row is kept (ms), so the same recording sent again counts once (review 2026-12-07): the
- * app waits 70 s for an answer and Cloudflare gives the work 30 s after the phone hangs up (RECORDING_RUNS_MS in
- * index.ts), then the whole file sent again gets its own 70 s. Three of those runs leaves room for both uploads.
+ * How long a settled recording's row is kept at least (ms), so the same recording sent again counts once (review
+ * 2026-12-07): the app waits 70 s for an answer and Cloudflare gives the work 30 s after the phone hangs up
+ * (RECORDING_RUNS_MS in index.ts), then the whole file sent again gets its own 70 s. Three of those runs leaves room for
+ * both uploads. The person can tap Try again much later, so forget never deletes the row of the recording being sent, and
+ * isn't called while the app says one is waiting (X-Recording-Waiting).
  */
 export const RECORDING_REUSE_MS = 3 * 100_000;
 
@@ -111,10 +113,12 @@ export interface Store {
    * already holds or counted goes through even when nothing is left now: that recording's time was taken already.
    */
   claimed(device: string, recording: string): Promise<Claim | null>;
+  /** Deletes [device]'s rows of named recordings counted before [before] (ms), but never the one named [sending]. */
+  forget(device: string, before: number, sending: string | null): Promise<void>;
   /**
    * Counts [hold] [seconds] (what OpenRouter measured, 0 when no model typed it) in place of what it held, once; a hold
-   * given back since (expired) is counted all of [seconds]. A row the phone named stays [RECORDING_REUSE_MS] for the same
-   * recording sent again, and is then deleted with the others; bought hours can stay below zero, as in charge.
+   * given back since (expired) is counted all of [seconds]. A row the phone named stays for the same recording sent
+   * again, until forget; bought hours can stay below zero, as in charge.
    */
   settle(hold: Hold, seconds: number): Promise<void>;
   /**
@@ -220,8 +224,7 @@ export function d1Store(db: D1Database): Store {
     db.prepare(`SELECT * FROM yiddish_takes WHERE ${where} = ?`).bind(value).first<TakeRow>();
   /**
    * For account's batch: gives back, once, what [device]'s holds in [h]'s table made before [before] (ms) still hold, on
-   * the counter each is held on, and marks them expired (settleTake and settle still count one whose result comes). For
-   * recordings, settled rows are pruned separately in account even when nothing expired.
+   * the counter each is held on, and marks them expired (settleTake and settle still count one whose result comes).
    */
   const expire = (h: Holds, device: string, before: number) => {
     const stale = (bucket: string, cols = "1") => `SELECT ${cols} FROM ${h.table} WHERE device = ?1 AND state = 'held' ` +
@@ -306,14 +309,12 @@ export function d1Store(db: D1Database): Store {
       let results: D1Result[];
       try {
         results = await db.batch(stale == null ? reads : [...reads,
-          db.prepare("DELETE FROM recording_holds WHERE device = ?1 AND state = 'settled' AND recording IS NOT NULL " +
-            "AND settled_at < ?2").bind(device, stale.recordings - RECORDING_REUSE_MS),
           db.prepare("SELECT 1 FROM recording_holds WHERE device = ?1 AND state = 'held' AND created_at < ?2 " +
             "UNION ALL SELECT 1 FROM yiddish_takes WHERE device = ?1 AND state = 'held' AND created_at < ?3 LIMIT 1")
             .bind(device, stale.recordings, stale.takes),
         ]);
         // Recheck and refund atomically with a fresh balance. A concurrent settlement wins only once.
-        if (stale && results[reads.length + 1].results.length) {
+        if (stale && results[reads.length].results.length) {
           results = (await db.batch([...expire(TAKES, device, stale.takes),
             ...expire(RECORDINGS, device, stale.recordings), ...reads])).slice(-reads.length);
         }
@@ -374,6 +375,15 @@ export function d1Store(db: D1Database): Store {
         // A database without recording_holds yet, or without the column (schema.sql): no row to find.
         if (!noColumn(e) && !noTable(e)) throw e;
         return null;
+      }
+    },
+    async forget(device, before, sending) {
+      try {
+        await db.prepare("DELETE FROM recording_holds WHERE device = ? AND state = 'settled' AND settled_at < ? AND recording != ?")
+          .bind(device, before, sending ?? "").run();
+      } catch (e) {
+        // A database without recording_holds yet, or without the columns added to it (schema.sql): nothing to delete.
+        if (!noTable(e) && !noColumn(e)) throw e;
       }
     },
     async settle(h, seconds) {

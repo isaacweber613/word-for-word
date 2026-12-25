@@ -23,6 +23,25 @@ object CloudTranscription {
         }
     }
 
+    /**
+     * What stays the same on every try at one recording, so Word for Word's server counts it once: its name [id], and the
+     * compressed file and its seconds of sound the first try [sent]. After a failure it is [waiting] until Try again typed
+     * it or the person let it go. While any is, every request to the server says so (X-Recording-Waiting), and the server
+     * keeps what it needs to know the recording again.
+     */
+    class Tries {
+        val id: String = java.util.UUID.randomUUID().toString()
+        @Volatile internal var sent: Pair<ByteArray, Double>? = null
+        internal var waiting: Boolean
+            get() = this in failed
+            set(on) { if (on) failed += this else failed -= this }
+
+        internal companion object {
+            private val failed: MutableSet<Tries> = java.util.Collections.synchronizedSet(HashSet())
+            val anyWaiting get() = failed.isNotEmpty()
+        }
+    }
+
     private fun prefs(context: Context) = context.getSharedPreferences("phonewhisper", Context.MODE_PRIVATE)
 
     private val builtIn = TranscriberClient.CLOUD_MODELS.map { it.id }.toSet()
@@ -156,16 +175,16 @@ object CloudTranscription {
      * name, so a recording the server already typed, whose answer never arrived, isn't counted again (review 2026-12-23).
      */
     fun send(context: Context, rec: Recording, take: Take?, callback: (Outcome) -> Unit) =
-        run(context, rec.size, { WavWriter.encode(rec.pcm()) }, take, rec, callback)
+        run(context, rec.size, { WavWriter.encode(rec.pcm()) }, take, rec.tries, callback)
 
-    /** [wav] is 16 kHz, 16-bit mono, as WavWriter makes it; compressed here before it's sent. */
-    fun run(context: Context, wav: ByteArray, callback: (Outcome) -> Unit) =
-        run(context, wav.size - 44L, { wav }, null, null, callback)
+    /** [wav] is 16 kHz, 16-bit mono, as WavWriter makes it; compressed here before it's sent. Give a later try the same [tries]. */
+    fun run(context: Context, wav: ByteArray, tries: Tries = Tries(), callback: (Outcome) -> Unit) =
+        run(context, wav.size - 44L, { wav }, null, tries, callback)
 
-    private fun run(context: Context, pcmBytes: Long, wavOf: () -> ByteArray, take: Take?, rec: Recording?,
+    private fun run(context: Context, pcmBytes: Long, wavOf: () -> ByteArray, take: Take?, tries: Tries?,
                     callback: (Outcome) -> Unit) {
         // A recording made without a take (a shared file, or after the Yiddish PC was off) gets its own name too.
-        var target = take?.target ?: targetFor(context).withRecording(rec?.id ?: java.util.UUID.randomUUID().toString())
+        var target = take?.target ?: targetFor(context).withRecording(tries?.id ?: java.util.UUID.randomUUID().toString())
         val model = target.model
         val deviceId = target.deviceId
         // Audio length to a tenth of a second (32,000 bytes a second), for usage stats.
@@ -252,14 +271,14 @@ object CloudTranscription {
             // A take's stream already has everything but the last moments. It has nothing when its
             // gate heard no speech at all: the whole recording then goes as WAV, so a word Silero
             // missed still reaches the model.
-            val before = rec?.sent
+            val before = tries?.sent
             ogg = if (stream != null) take.finishUpload() else before?.first ?: OggOpus.encode(wav, bitRate)
             compressMs = if (stream != null) take.compressMs else (System.nanoTime() - t) / 1_000_000
             if (stream != null && ogg != null) {
                 sentSeconds = Math.round(stream.samplesKept / 1600.0) / 10.0
                 streamed = take.upload
             } else if (before != null) sentSeconds = before.second
-            ogg?.let { rec?.sent = it to sentSeconds }
+            ogg?.let { tries?.sent = it to sentSeconds }
             Log.i(TAG, "Compressed $pcmBytes bytes to ${ogg?.size ?: 0} in $compressMs ms (${sentSeconds} s of $seconds s sent)")
             if (deviceId != null) {
                 // Usually saved long ago; only the first recording on a phone waits for Google Play here.

@@ -5,7 +5,6 @@ import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.util.UUID
 
 /**
  * The sound of one dictation (16 kHz, 16-bit mono), written to a private file as the microphone gives it (review
@@ -17,10 +16,9 @@ import java.util.UUID
  * When the phone's storage is full, what doesn't fit in the file stays in memory, so the dictation still works.
  */
 class Recording internal constructor(private val dir: File, val time: Long = System.currentTimeMillis()) {
-    /** The app's name for this recording on every try at it, a tap on Try again too, so the server counts it once. */
-    val id: String = UUID.randomUUID().toString()
-    /** The compressed file the first try sent and its seconds of sound: a later try sends the same one. */
-    @Volatile internal var sent: Pair<ByteArray, Double>? = null
+    /** The same on every try at this recording, a tap on Try again too, so the server counts it once. */
+    internal val tries = CloudTranscription.Tries()
+    val id get() = tries.id
     /** History already has an entry for this recording, at [time]. Only read and written where History is written. */
     internal var inHistory = false
 
@@ -78,6 +76,7 @@ class Recording internal constructor(private val dir: File, val time: Long = Sys
     /** The words are typed, or the person threw the recording away. */
     @Synchronized
     fun delete() {
+        tries.waiting = false
         close()
         file.delete()
         rest.reset()

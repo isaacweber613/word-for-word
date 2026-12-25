@@ -1,6 +1,6 @@
 # Privacy policy for Word for Word
 
-Last updated: December 23, 2026. Developer: Isaac Weber.
+Last updated: December 24, 2026. Developer: Isaac Weber.
 
 Word for Word is an Android dictation app. You tap a floating button, speak, and the app types your exact words into the text box you're in.
 
@@ -8,7 +8,7 @@ Word for Word is an Android dictation app. You tap a floating button, speak, and
 
 Tapping the floating button records audio until you tap again. With your own API key, the app sends the recording directly from your phone to OpenRouter. OpenRouter passes the audio to the speech-to-text model you picked. In the Play Store build, if you have not entered a key, the recording goes through Word for Word's server (a Cloudflare Worker), which passes it to OpenRouter. That server processes the recording in transit and does not store the recording or transcription in its database.
 
-For free minutes, the app also sends a SHA-256 hash of its Android device ID. The server stores that hash, the UTC calendar month, and seconds used in a Cloudflare D1 database to enforce the monthly allowance. The hash can stay the same after reinstalling the app. These records currently have no automatic deletion schedule. So that a recording sent again after a lost connection is counted once, the server also keeps, with that hash, the recording's length, the time, and a one-way fingerprint made from its sound and a random name. The sound can't be rebuilt from it. The server deletes it the next time the phone uses the server, once it is more than about seven minutes old.
+For free minutes, the app also sends a SHA-256 hash of its Android device ID. The server stores that hash, the UTC calendar month, and seconds used in a Cloudflare D1 database to enforce the monthly allowance. The hash can stay the same after reinstalling the app. These records currently have no automatic deletion schedule. So that a recording sent again after a lost connection is counted once, the server also keeps, with that hash, the recording's length, the time, and a one-way fingerprint made from its sound and a random name. The sound can't be rebuilt from it. Once it is more than about seven minutes old, the server deletes it the next time you open the app or send another recording, unless a recording is still waiting for you to try it again.
 
 To stop free minutes from being used by anything other than the Play Store app, the Play Store build asks Google Play Integrity, once per install, to confirm that it is the app from Google Play on a phone that passes Google Play's basic checks. Google Play handles that check under its own terms and gives the app a token tied to the same device hash. The app sends the token to Word for Word's server, which asks Google to read it, keeps nothing from it, and gives the phone a code it sends with each later request. If the check fails, the server keeps the device hash, the phone's maker and model, its Android and app versions, why the check failed, how many times, and when, so the developer can help. That record is deleted if the phone passes later, unless the developer gave that phone hours.
 
