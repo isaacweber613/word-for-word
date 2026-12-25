@@ -1,5 +1,6 @@
 package com.kafkasl.phonewhisper
 
+import android.content.Context
 import android.content.SharedPreferences
 import org.json.JSONArray
 import org.json.JSONObject
@@ -60,6 +61,12 @@ object SettingsBackup {
      * which keeps two people's voices apart in training.
      */
     val THIS_PHONE = setOf("device_token", "acc_disclosure_agreed", YiddishServer.CONSENT, "yiddish_install")
+
+    /** Imports [values], and stops or starts usage data as they say. */
+    fun restore(context: Context, values: Map<String, Any>) {
+        apply(context.getSharedPreferences("phonewhisper", Context.MODE_PRIVATE), values)
+        Analytics.followSwitch(context)
+    }
 
     /** Replaces every current setting with [values], except [THIS_PHONE], which keep this phone's own. */
     fun apply(prefs: SharedPreferences, values: Map<String, Any>) {
