@@ -189,7 +189,9 @@ object YiddishServer {
         }
         var wait = 3000L
         while (true) {
-            Thread.sleep(wait)
+            // Stop, or closing the share screen, interrupts this thread (ShareActivity.onDestroy). The share is over then and
+            // its answer is ignored, but an exception leaving this thread would close the whole app.
+            try { Thread.sleep(wait) } catch (_: InterruptedException) { return TranscriberClient.Result(null, "Stopped.") }
             val ask = Request.Builder()
                 .url("$base/api/job/status")
                 .header("x-password", PASSWORD)
