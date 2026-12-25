@@ -43,8 +43,13 @@ object Access {
     /** Whose hours this phone uses: the Google email, or the name on the page. */
     fun who(context: Context): String? = prefs(context).getString(WHO, null)
 
-    fun clear(context: Context) = prefs(context).edit().remove(CODE).remove(WHO).apply()
+    /** The server no longer knows [code], so it is dropped, unless a link has put another one here since that was asked. */
+    @Synchronized
+    fun drop(context: Context, code: String) {
+        if (code(context) == code) prefs(context).edit().remove(CODE).remove(WHO).apply()
+    }
 
+    @Synchronized
     private fun save(context: Context, code: String, who: String) =
         prefs(context).edit().putString(CODE, code).putString(WHO, who).apply()
 
@@ -60,7 +65,7 @@ object Access {
     /** Checks a code from a tapped link with the server and keeps it when it's good. */
     fun useCode(context: Context, raw: String, callback: (Answer) -> Unit) {
         val code = normalize(raw) ?: return callback(Answer(null, "An access code has 12 letters and numbers."))
-        val request = Request.Builder().url(BuildConfig.SERVICE_URL + "/v1/usage")
+        val request = Request.Builder().url(FreeMinutes.server + "/v1/usage")
             .header("X-Device-Id", FreeMinutes.deviceId(context)).header("X-Access-Code", code).get().build()
         http.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) = callback(Answer(null, "Couldn't reach the server. Try again."))
