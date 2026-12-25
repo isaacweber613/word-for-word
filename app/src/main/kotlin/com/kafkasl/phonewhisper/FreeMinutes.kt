@@ -19,6 +19,9 @@ import kotlin.concurrent.thread
  * minutes; they use the server only with an access code (Access), else the person's own key.
  */
 object FreeMinutes {
+    /** Tests point it at a local server. */
+    internal var server = BuildConfig.SERVICE_URL
+
     /** The Play build: free minutes, the subscription, and Google Play's word for the phone. */
     val available get() = BuildConfig.FLAVOR == "play"
 
@@ -147,7 +150,7 @@ object FreeMinutes {
     fun usageNow(context: Context): Usage? {
         register(context)
         fun ask(retried: Boolean): Usage? {
-            val request = identify(Request.Builder().url(BuildConfig.SERVICE_URL + "/v1/usage"), context).get().build()
+            val request = identify(Request.Builder().url(server + "/v1/usage"), context).get().build()
             return try {
                 http.newCall(request).execute().use { response ->
                     val body = response.body?.string()
@@ -155,8 +158,10 @@ object FreeMinutes {
                         val errCode = try { JSONObject(body ?: "").optJSONObject("error")?.optString("code") } catch (_: Exception) { null }
                         if (errCode == "device_unverified" && register(context, again = true) != null) return ask(true)
                     }
-                    // The code was removed on the access page: stop sending it.
-                    try { if (response.isSuccessful && JSONObject(body ?: "").let { it.has("access") && it.isNull("access") }) Access.clear(context) }
+                    // The code was removed on the access page: stop sending it. Only the code this request carried: a link
+                    // tapped while it was on its way has saved a new one, which this answer says nothing about.
+                    val asked = request.header("X-Access-Code")
+                    try { if (asked != null && response.isSuccessful && JSONObject(body ?: "").let { it.has("access") && it.isNull("access") }) Access.drop(context, asked) }
                     catch (e: Exception) { }
                     val usage = try {
                         if (!response.isSuccessful || body == null) null
