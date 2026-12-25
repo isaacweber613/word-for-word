@@ -69,6 +69,7 @@ function memoryStore(init: Partial<{ free: number; models: Models; sub: Sub | nu
         ? { kind: "settled" as const, seconds: row.hold.seconds }
         : { kind: "reused" as const, hold: row.hold, charged: row.charged }) : null;
     },
+    async forget() { /* the real tables only (local.test.ts) */ },
     async settle(h, seconds) {
       const named = h.recording ? h.device + "/" + h.recording : null;
       const row = named ? s.holds.get(named) : null;
@@ -158,7 +159,7 @@ describe("transcription server", () => {
     const account = (at: number) => store.account(device, month, null, { takes: at, recordings: at });
     expect((await account(10)).freeUsed).toBe(10);
     expect(batch).toHaveBeenCalledOnce();
-    expect(batch.mock.calls[0][0]).toHaveLength(7);
+    expect(batch.mock.calls[0][0]).toHaveLength(6);
     const pending = account(11);
     await store.settle(hold, 4);
     expect((await pending).freeUsed).toBe(4);

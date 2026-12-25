@@ -88,6 +88,8 @@ class ShareActivity : AppCompatActivity() {
         val turns = mutableListOf<Pair<Int, String>>()
         var state = State.WAITING
         var paused = false
+        /** For the piece being sent, the same when it is tried again. */
+        @Volatile var tries = CloudTranscription.Tries()
     }
 
     private class FailedPiece(val task: Task, val piece: ByteArray, val message: String)
@@ -415,7 +417,7 @@ class ShareActivity : AppCompatActivity() {
             }
             return
         }
-        CloudTranscription.run(applicationContext, wav) { o ->
+        CloudTranscription.run(applicationContext, wav, task.tries) { o ->
             ui {
                 if (gone(task)) return@ui
                 if (o.text != null) {
@@ -483,6 +485,7 @@ class ShareActivity : AppCompatActivity() {
 
     private fun addFailure(task: Task, piece: ByteArray, message: String) {
         if (gone(task)) return
+        task.tries.waiting = !task.share.suppressFailures
         if (task.share.suppressFailures) {
             task.state = State.SKIPPED
             checkFinished(task.share)
@@ -527,7 +530,7 @@ class ShareActivity : AppCompatActivity() {
         val items = failed.toList()
         failed.clear()
         failureShowing = false
-        for (item in items) item.task.state = State.SKIPPED
+        for (item in items) { item.task.state = State.SKIPPED; item.task.tries.waiting = false }
         for (share in items.map { it.task.share }.distinct()) {
             if (outOfTime) {
                 share.suppressFailures = true
@@ -564,6 +567,8 @@ class ShareActivity : AppCompatActivity() {
             if (speakers != null) { task.turns += share.speakers.add(speakers); share.labelled = true }
             else if (text.isNotBlank()) task.turns += -1 to text.trim()
         }
+        task.tries.waiting = false
+        task.tries = CloudTranscription.Tries()
         task.done += pieceSize
         task.at = task.done
         if (task.done >= task.total) taskDone(task) else nextPiece(task)
@@ -614,6 +619,7 @@ class ShareActivity : AppCompatActivity() {
         share.over = true
         shares -= share
         for (task in share.tasks) {
+            task.tries.waiting = false
             task.pcm?.delete()
             task.pcm = null
         }

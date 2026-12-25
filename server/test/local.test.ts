@@ -638,11 +638,45 @@ describe("a local run of the server", () => {
       await new Promise((r) => setTimeout(r, 200));
       expect(await usage(d)).toBeCloseTo(20, 6);
       expect(openrouterCalls()).toHaveLength(2);
-      // Older than any retry can be: the next request forgets it, and there is no row left.
-      await server.db.prepare("UPDATE recording_holds SET settled_at = settled_at - ? WHERE device = ?").bind(401_000, d).run();
+      // Its answer arrived, so nothing is waiting: the app's next request forgets it, and there is no row left.
+      await age(d, 401_000);
       await server.fetch("/v1/usage", { headers: phone(d) });
-      const left = await server.db.prepare("SELECT count(*) AS n FROM recording_holds WHERE device = ?").bind(d).first<{ n: number }>();
-      expect(left!.n).toBe(0);
+      expect(await server.eventually(() => rows(d), (n) => n === 0)).toBe(0);
+      server.calls.length = 0;
+    });
+
+    const age = (d: string, ms: number) =>
+      server.db.prepare("UPDATE recording_holds SET settled_at = settled_at - ?1, created_at = created_at - ?1 WHERE device = ?2").bind(ms, d).run();
+    const rows = (d: string) => server.db.prepare("SELECT count(*) AS n FROM recording_holds WHERE device = ?").bind(d)
+      .first<{ n: number }>().then((r) => r!.n);
+
+    it("counts it once however late the person taps Try again", async () => {
+      server.stand.openrouter = async () => Response.json({ text: "hi", usage: { seconds: 20, cost: 20 * 0.1 / 3600 } });
+      const d = deviceId(73);
+      const send = (headers: Record<string, string>) => server.fetch("/v1/transcriptions", { method: "POST", headers, body: recording(20) });
+      expect((await send(named(d))).status).toBe(200);
+      expect(await server.eventually(() => usage(d), (s) => Math.abs(s - 20) < 1e-6)).toBeCloseTo(20, 6);
+      // Any app version, a day later and again a day after that.
+      for (let i = 0; i < 2; i++) {
+        await age(d, DAY);
+        expect((await send(named(d))).status).toBe(200);
+        await new Promise((r) => setTimeout(r, 200));
+        expect(await usage(d)).toBeCloseTo(20, 6);
+      }
+      // Meanwhile the app is opened and a file is shared: the app says the first recording still waits.
+      const waiting = { "X-Recording-Waiting": "1" };
+      await server.fetch("/v1/usage", { headers: { ...phone(d), ...waiting } });
+      expect((await send({ ...phone(d), ...waiting, "X-Recording-Id": "another-recording" })).status).toBe(200);
+      expect(await server.eventually(() => usage(d), (s) => Math.abs(s - 40) < 1e-6)).toBeCloseTo(40, 6);
+      await new Promise((r) => setTimeout(r, 200));
+      expect(await rows(d)).toBe(2);
+      expect((await send({ ...named(d), ...waiting })).status).toBe(200);
+      await new Promise((r) => setTimeout(r, 200));
+      expect(await usage(d)).toBeCloseTo(40, 6);
+      // Nothing waits any more: the rows go, except the recording just sent.
+      await age(d, DAY);
+      expect((await send(named(d))).status).toBe(200);
+      expect(await server.eventually(() => rows(d), (n) => n === 1)).toBe(1);
       server.calls.length = 0;
     });
 

@@ -46,6 +46,7 @@ object FreeMinutes {
         header("X-Device-Id", deviceId(context))
         deviceToken(context)?.let { header("X-Device-Token", it) }
         Access.code(context)?.let { header("X-Access-Code", it) }
+        if (CloudTranscription.Tries.anyWaiting) header("X-Recording-Waiting", "1")
     }
 
     /**

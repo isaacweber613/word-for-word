@@ -111,7 +111,13 @@ android {
     @Suppress("DEPRECATION")
     kotlinOptions { jvmTarget = "17" }
 
-    testOptions { unitTests { isIncludeAndroidResources = true } }
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+            // Android calls answer null, 0 or false instead of throwing, so code that needs a Context runs here (FakeContext).
+            isReturnDefaultValues = true
+        }
+    }
 }
 
 dependencies {

@@ -413,6 +413,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         // Turning the service off mid-recording used to leave the microphone recording in the
         // background, since the recording thread runs until the state leaves RECORDING.
         state = State.IDLE
+        failed?.tries?.waiting = false
         liveTake++
         eleven?.cancel()
         eleven = null
@@ -896,6 +897,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         handler.post {
             keepInHistory(rec, msg, model)
             failed = rec
+            rec.tries.waiting = true
             state = State.RETRY
             setBusy(false)
             setAppearance(COLOR_RETRY)

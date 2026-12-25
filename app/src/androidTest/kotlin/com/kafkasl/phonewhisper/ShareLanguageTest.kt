@@ -36,11 +36,14 @@ class ShareLanguageTest {
     private val old = names.associateWith { prefs.getString(it, null) }
     private val hadConsent = prefs.getBoolean(YiddishServer.CONSENT, false)
     private val oldUrl = TranscriberClient.openRouterUrl
+    private val oldServer = TranscriberClient.serverUrl
     private val oldBase = YiddishServer.base
     private val dir = File(app.cacheDir, "share-language-test")
     private val before = HistoryStore.all(app).map { it.time }.toSet()
 
     private val paths = CopyOnWriteArrayList<String>()
+    /** What Word for Word's server got: each recording's name and bytes. The first gets no answer. */
+    private val named = CopyOnWriteArrayList<Pair<String?, List<Byte>>>()
     private val cloudArrived = CountDownLatch(1)
     private val cloudRelease = CountDownLatch(1)
     private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
@@ -65,6 +68,7 @@ class ShareLanguageTest {
         cloudRelease.countDown()
         server.close()
         TranscriberClient.openRouterUrl = oldUrl
+        TranscriberClient.serverUrl = oldServer
         YiddishServer.base = oldBase
         prefs.edit().apply {
             for ((k, v) in old) if (v == null) remove(k) else putString(k, v)
@@ -83,13 +87,19 @@ class ShareLanguageTest {
             head.append(b.toChar())
         }
         var left = Regex("(?i)content-length: (\\d+)").find(head)?.groupValues?.get(1)?.toInt() ?: 0
+        val body = java.io.ByteArrayOutputStream()
         val buf = ByteArray(8192)
         while (left > 0) {
             val n = input.read(buf, 0, minOf(buf.size, left))
             if (n < 0) break
+            body.write(buf, 0, n)
             left -= n
         }
         val path = head.split(' ')[1]
+        if (path == "/server" && head.startsWith("POST")) {
+            named += Regex("(?i)x-recording-id: (\\S+)").find(head)?.groupValues?.get(1) to body.toByteArray().toList()
+            if (named.size == 1) return
+        }
         paths += path
         val json = when (path) {
             "/api/job" -> "{\"job\":\"1\"}"
@@ -233,6 +243,24 @@ class ShareLanguageTest {
             s.press(AlertDialog.BUTTON_NEGATIVE)
             until("the good file should be saved") { added().isNotEmpty() }
             assertEquals(listOf("From the cloud model"), added())
+        }
+    }
+
+    @Test fun tryAgainSendsTheSameRecordingUnderTheSameName() {
+        TranscriberClient.serverUrl = TranscriberClient.openRouterUrl.replace("/cloud", "/server")
+        prefs.edit().remove("api_key").putString("access_code", "AAAABBBBCCCC").commit()
+        cloudRelease.countDown()
+        ActivityScenario.launch<ShareActivity>(share("one.wav")).use { s ->
+            s.press(AlertDialog.BUTTON_NEGATIVE)
+            until("the lost answer should offer Try again") {
+                var offered = false
+                s.onActivity { a -> offered = box(a)?.takeIf { it.isShowing }?.getButton(AlertDialog.BUTTON_POSITIVE)?.text?.toString() == "Try again" }
+                offered
+            }
+            s.press(AlertDialog.BUTTON_POSITIVE)
+            until("the second try should be saved") { added().isNotEmpty() }
+            assertEquals(2, named.size)
+            assertEquals(named[0], named[1])
         }
     }
 

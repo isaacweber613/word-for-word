@@ -266,6 +266,7 @@ object TranscriberClient {
             t.deviceToken?.let { builder.header("X-Device-Token", it) }
             t.accessCode?.let { builder.header("X-Access-Code", it) }
             recordingHeader(t)?.let { builder.header("X-Recording-Id", it) }
+            if (CloudTranscription.Tries.anyWaiting) builder.header("X-Recording-Waiting", "1")
         } else {
             builder.url(openRouterUrl)
                 .header("Authorization", "Bearer ${t.apiKey}")
