@@ -2,18 +2,18 @@
 
 > **Audience:** Any future AI coding agent or engineer inheriting this repository cold.
 > **Repository:** `isaacweber613/word-for-word` (public GitHub repo, default branch `main`; forked from `kafkasl/phone-whisper`).
-> **Last verified:** 2026-12-20 against `v0.9.59` (`versionCode = 96`, commit `e1803a53`).
+> **Last verified:** 2026-12-27 against `v0.9.64` (`versionCode = 101`, commit `18220a6a`).
 
 ## Executive Summary
 
 **Word for Word** (`applicationId = com.isaacweber.wordforword`, Kotlin package `com.kafkasl.phonewhisper`) is a push-to-talk dictation app for Android 6+ (`minSdk = 23`, `compileSdk = 36`, `targetSdk = 36`). Unlike voice keyboards, it leaves the user's normal keyboard intact and uses an Android `AccessibilityService` to:
 
 1. Show a floating microphone button whenever the keyboard is open or a text field has cursor focus (or trigger via a physical keypad shortcut), plus a side cancel `✕` while recording standard takes.
-2. Record 16 kHz 16-bit mono PCM audio, trim >1 s pauses with on-device Silero VAD, stream-compress to Ogg Opus, and stream the upload *while speaking* (`CloudTranscription.Take`, raw `audio/ogg` to servers advertising `X-Accepts-Audio: ogg`, Android 10+).
-3. Transcribe speech verbatim (no LLM rewriting) via OpenRouter speech-to-text models—either directly with the user's own OpenRouter API key, or through Word for Word's Cloudflare Worker proxy (`server/`) for Google Play free minutes, paid subscriptions, and link-based access grants (with `X-Recording-Id` idempotent holds).
+2. Record 16 kHz 16-bit mono PCM audio (written to disk from the first second in `Recording` so interrupted takes recover into History), trim >1 s pauses with on-device Silero VAD, stream-compress to Ogg Opus, and stream the upload *while speaking* (`CloudTranscription.Take`, raw `audio/ogg` to servers advertising `X-Accepts-Audio: ogg`, Android 10+).
+3. Transcribe speech verbatim (no LLM rewriting) via OpenRouter speech-to-text models—either directly with the user's own OpenRouter API key, or through Word for Word's Cloudflare Worker proxy (`server/`) for Google Play free minutes, paid subscriptions, and link-based access grants (with `X-Recording-Id` + `X-Recording-Waiting` + audio-hash idempotent holds so retries count once, however late).
 4. Optionally run **Live transcription** (off by default): either splitting cloud takes at 500 ms pauses via an on-device pure-Kotlin Silero VAD v6 (`SileroVad.kt`, `PauseSplitter.kt`) or—when the user enters their own ElevenLabs API key—streaming directly over WebSocket to ElevenLabs Scribe v3 Live (`ElevenLabsLive.kt`) with in-place partial updates on Android 13+.
 5. Type the exact words at the cursor (Android 13+ Accessibility IME `commitText`, falling back to `ACTION_SET_TEXT`, paste, or clipboard copy).
-6. Transcribe single or multiple shared audio/video files in the background—decoding in batches, encoding Ogg Opus asynchronously, and uploading all cloud files in parallel with notification-only progress (`ShareActivity`, `ShareNotice`), Recents replay protection (`autoRemoveFromRecents` + `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` guard), verified clipboard copy (`TranscriptClipboard`), optional shared-audio retention, and one-ZIP History export (`HistoryExport`)—plus optional Yiddish dictation routed to an external Yiddish speech model Worker (`yiddishtry`), optional speaker labels with on-device voice naming for shared Yiddish files (`Speakers`), and optional Credential Manager Google Sign-In to save Yiddish texts to the external website history (`WebAccount`).
+6. Transcribe single or multiple shared audio/video files in the background—decoding in batches, encoding Ogg Opus asynchronously, asking each share's language independently and giving separately shared recordings their own History entry, clipboard copy, and notification, uploading all cloud files in parallel with notification-only progress (`ShareActivity`, `ShareNotice`), Recents replay protection (`autoRemoveFromRecents` + `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` guard), verified clipboard copy (`TranscriptClipboard`, including stuck-lock detection), optional shared-audio retention, and one-ZIP History export (`HistoryExport`)—plus optional Yiddish dictation routed to an external Yiddish speech model Worker (`yiddishtry`), optional speaker labels with on-device voice naming for shared Yiddish files (`Speakers`), and optional Credential Manager Google Sign-In to save Yiddish texts to the external website history (`WebAccount`).
 
 ### Distribution & Live Surfaces
 
@@ -97,7 +97,7 @@ Read only the files needed for your current task:
 | [`codebase-map.md`](codebase-map.md) | Full annotated directory tree, all Android/Worker entry points, and module-by-module symbol reference (including flavor overrides and legacy upstream files). |
 | [`decisions.md`](decisions.md) | Architectural Decision Records (ADRs) from git history and code comments, plus hard invariants ("NEVER break these"). |
 | [`access-and-ops.md`](access-and-ops.md) | Service & dashboard map, secrets/env-var inventory (names & storage locations only), local testing runbook, release/deploy pipelines, and failure recovery. |
-| [`roadmap.md`](roadmap.md) | Verified state as of 2026-12-20, open PRs/branches, known caveats/tech debt, and prioritized next steps through Play production launch. |
+| [`roadmap.md`](roadmap.md) | Verified state as of 2026-12-27, open PRs/branches, known caveats/tech debt, and prioritized next steps through Play production launch. |
 | [`READ-THIS-LAST.md`](READ-THIS-LAST.md) | Candid orientation: the 5 most fragile parts of the codebase, common time-wasting pitfalls, and an exact "first 5 minutes" checklist. |
 
 ### Existing Authoritative Repository Docs
