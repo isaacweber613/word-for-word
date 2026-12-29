@@ -21,8 +21,8 @@ import kotlin.concurrent.thread
  * Turning the phone makes most apps build their screen anew, so the box is a new one ([SameBox]). It is
  * looked for as soon as the old one is gone ([look], on every window or focus event), and the first screen
  * seen then decides: waiting until the words arrive would take another chat opened after the turn for it.
- * Only a window with another width is believed to be the turned one. A change that keeps the width (dark mode,
- * font size) looks the same as opening another chat, so if the box is gone after one, the words are copied.
+ * Only a window that went from upright to sideways or back is believed to be the turned one. Any other change
+ * (dark mode, font size) looks the same as opening another chat, so if the box is gone after one, the words are copied.
  */
 class StartBox(private val service: AccessibilityService) {
     private val handler = android.os.Handler(service.mainLooper)
@@ -33,8 +33,8 @@ class StartBox(private val service: AccessibilityService) {
     var node: AccessibilityNodeInfo? = null
         private set
     private var id: BoxId? = null
-    /** Its window's width, which a turn changes. */
-    private var width: Int? = null
+    /** Whether its window is wider than it is tall, which a turn changes. */
+    private var wide: Boolean? = null
     /** Counts every box the keyboard connection started or finished with. */
     private var inputs = 0
     /** [inputs] at the start, or null without a keyboard connection. */
@@ -72,15 +72,15 @@ class StartBox(private val service: AccessibilityService) {
         // Its place in the window takes many calls into the app, so they never hold up the button.
         thread {
             val found = try { boxId(box, if (box.viewIdResourceName == null) orderOf(box) else null) } catch (_: Exception) { null }
-            val w = windowWidth(box)
-            handler.post { if (node === box) { id = found; width = w } }
+            val w = isWide(box)
+            handler.post { if (node === box) { id = found; wide = w } }
         }
     }
 
     private fun set(box: AccessibilityNodeInfo?, boxId: BoxId?) {
         node = box
         id = boxId
-        width = null
+        wide = null
         remade = false
         left = false
     }
@@ -97,9 +97,10 @@ class StartBox(private val service: AccessibilityService) {
         val box = node ?: return
         if (alive(box)) {
             left = false
-            if (remade && width != null) {
-                val now = windowWidth(box)
-                if (now != null && now != width) { width = now; remade = false }
+            // The app kept its window through the turn.
+            if (remade && wide != null) {
+                val now = isWide(box)
+                if (now != null && now != wide) { wide = now; remade = false }
             }
             return
         }
@@ -107,15 +108,15 @@ class StartBox(private val service: AccessibilityService) {
         val root = try { service.rootInActiveWindow } catch (_: Exception) { null } ?: return
         // The turn itself can put Android's own windows in front for a moment.
         if (root.packageName?.toString() == "com.android.systemui") return
-        val again = remadeBox(root)?.takeIf { (box, _) ->
-            val now = windowWidth(box)
-            width != null && now != null && now != width
-        }
+        val now = isWide(root)
+        // The turned screen isn't laid out yet: the next look decides.
+        if (now == null) return
+        val again = if (wide != null && now != wide) remadeBox(root) else null
         Log.i(TAG, "The screen was made anew; the box is ${if (again == null) "not on it" else "there again"}")
         if (again == null) { remade = false; left = true; return }
         startInputs = null
         set(again.first, again.second)
-        width = windowWidth(again.first)
+        wide = now
     }
 
     fun place(): Place {
@@ -142,8 +143,18 @@ class StartBox(private val service: AccessibilityService) {
     private fun isTextBox(node: AccessibilityNodeInfo) =
         node.isEditable || node.className?.toString()?.contains("EditText") == true
 
-    private fun windowWidth(box: AccessibilityNodeInfo): Int? = try {
-        box.window?.root?.takeIf { it.refresh() }?.let { root -> Rect().also { root.getBoundsInScreen(it) }.width() }
+    /** The top of [box]'s window. Android doesn't list a new window at once, so not through [AccessibilityNodeInfo.getWindow]. */
+    private fun top(box: AccessibilityNodeInfo) = generateSequence(box) { it.parent }.last()
+
+    /**
+     * Whether [node]'s window is wider than tall, or null when it has no size yet. From its size in its parent:
+     * its place on the screen includes the turn's animation, which still shows the new window turned the old way.
+     */
+    @Suppress("DEPRECATION")
+    private fun isWide(node: AccessibilityNodeInfo): Boolean? = try {
+        val top = top(node)
+        if (!top.refresh()) null
+        else Rect().also { top.getBoundsInParent(it) }.let { if (it.isEmpty) null else it.width() > it.height() }
     } catch (_: Exception) {
         null
     }
@@ -161,7 +172,7 @@ class StartBox(private val service: AccessibilityService) {
 
     /** Which text box [node] is in its window ([BoxId.order]), or null. */
     private fun orderOf(node: AccessibilityNodeInfo): Int? =
-        node.window?.root?.let { textBoxes(it).indexOf(node).takeIf { i -> i >= 0 } }
+        top(node).let { textBoxes(it).indexOf(node).takeIf { i -> i >= 0 } }
 
     private fun boxId(node: AccessibilityNodeInfo, order: Int?) = BoxId(node.packageName?.toString(),
         node.viewIdResourceName, pathOf(node), if (Build.VERSION.SDK_INT >= 24) node.window?.title?.toString() else null,
