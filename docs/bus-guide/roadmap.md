@@ -15,18 +15,14 @@
 
 ## 2. Open PRs, Issues & Branches
 
-### Open Pull Requests (1)
-- **PR #3 — `review/type-into-start-box`** *(opened 2026-11-26, product decision pending)*
-  - **Title:** *"Your choice: type dictated words into the box you started talking in, not where the cursor is when they arrive"*
-  - **What it changes:** Captures the focused box when recording starts so switching chats/apps mid-dictation never types into the wrong chat (instead copies to clipboard + History with a clear message). Includes screen-rotation re-matching (`SameBox.kt`, `SameBoxTest.kt`).
-  - **Status & known gap:** Split out of PR #1 because it is a UX behavior change requiring product approval. Has one documented edge case: in apps that recreate their entire window on rotation, switching chats *after* rotating and *before* text arrives can still match the new chat's box. Closing that gap requires tracking focus immediately post-rotation (with emulator verification) and rebasing onto `main`'s `0.9.33` IME `commitText` + Live transcription (`typeDraft`) text-insertion flow.
+### Open Pull Requests (0)
+- PR #3 (type into the box you started talking in) was approved by Isaac on 2026-12-29 and shipped, rewritten for the current app, in `0.9.65`.
 
 ### Open GitHub Issues (0)
 - No open issues on `isaacweber613/word-for-word` as of 2026-12-27.
 
 ### Remote Branches
 - `origin/main` — production trunk (`18220a6a`, `v0.9.64`).
-- `origin/review/type-into-start-box` — active branch for open PR #3.
 - Merged/stale remote branches safe to prune once confirmed no longer referenced: `origin/bold/instant-text`, `origin/ci/build-cache-and-trim-tests`, `origin/ci/probe-1224`, `origin/fix/access-link-code`, `origin/fix/history-unreadable`, `origin/fix/import-usage-off`, `origin/fix/retry-counts-once`, `origin/fix/stop-shared-yiddish`, `origin/fix/yiddish-answer-cut`, `origin/refactor/dead-legacy-code`, `origin/review/bug-security-pass`, `origin/review/server-security-money`, `origin/t3/5008901a`, `origin/t3/fix-grok-text-insertion`.
 
 ## 3. Known Caveats, Technical Debt & Pending Decisions
@@ -51,10 +47,7 @@
 2. Monitor email / Play Console for Google's decision on the **2026-12-07 Production access application** (usually <=7 days). Once approved, reconcile `docs/play-store/listing.md` and `docs/play-store/declarations.md` with current behavior before publishing the production release.
 3. Watch PostHog for spikes in `transcription_failed`, `live_failed`, `typed_dropped`, `device_check` refusals, or `upload_timing` / `warm_timing` regressions after the `0.9.60`–`0.9.64` disk-recording, share-isolation, clipboard-lock, and retry/reliability changes.
 
-### Step 2 — Resolve Open PR #3 (`review/type-into-start-box`)
-1. Confirm with the maintainer whether "always type into the start box (clipboard if switched)" is desired over current "type at current cursor" behavior.
-2. If yes: rebase onto `main`, adapt to Android 13+ IME `commitText` and Live transcription (`typeDraft`), close the post-rotation chat-switch gap, test on emulator, and merge.
-3. If no: close PR #3 and prune merged/stale remote branches (`bold/instant-text`, `review/bug-security-pass`, `review/server-security-money`, `t3/5008901a`, `t3/fix-grok-text-insertion`).
+### Step 2 — Done (2026-12-29): PR #3 shipped in `0.9.65`
 
 ### Step 3 — Pre-Scale Hardening (Before Opening Production Widely)
 1. Ask maintainer for concrete values to enable `OPENROUTER_PAID_KEY`, `MAX_RECORDING_SECONDS`, `DEVICE_LIMITER`, and `ADDRESS_LIMITER` in `server/wrangler.jsonc`.

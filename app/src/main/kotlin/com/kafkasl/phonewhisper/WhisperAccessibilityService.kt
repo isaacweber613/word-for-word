@@ -91,6 +91,10 @@ class WhisperAccessibilityService : AccessibilityService() {
 
     /** Volatile: the recording thread reads it to know when to stop. */
     @Volatile private var state = State.IDLE
+    /** The box this dictation's words go to: the one that had the cursor when it started, or when it was sent again. */
+    private val startBox by lazy { StartBox(this) }
+    /** Words of this take that were copied since their box was gone (Live transcription can have several pieces). */
+    private var copiedWords = ""
     /** The recording that failed to transcribe, kept so a tap can send it again. */
     private var failed: Recording? = null
     /** History writes run here, one at a time and in order, so saving audio never holds up typing. */
@@ -189,9 +193,13 @@ class WhisperAccessibilityService : AccessibilityService() {
         applyShortcutSettings()
         // Debug builds only: lets tests type text as if it were dictated, since emulators have no voice.
         //   adb shell am broadcast -a com.isaacweber.wordforword.DEBUG_DICTATE --es text "hello"
+        // or press the mic button, wherever it is:
+        //   adb shell am broadcast -a com.isaacweber.wordforword.DEBUG_DICTATE --ez tap true
         if (BuildConfig.DEBUG) {
             androidx.core.content.ContextCompat.registerReceiver(this, object : android.content.BroadcastReceiver() {
                 override fun onReceive(c: Context, i: android.content.Intent) {
+                    if (i.getBooleanExtra("tap", false)) { onTap("debug"); return }
+                    takeStartBox()
                     handleTranscriptionResult(i.getStringExtra("text"), "debug")
                 }
             }, android.content.IntentFilter("com.isaacweber.wordforword.DEBUG_DICTATE"),
@@ -208,11 +216,25 @@ class WhisperAccessibilityService : AccessibilityService() {
                 try { if (src.isEditable) isPlaceholder(src) } catch (_: Exception) {}
             }
         }
+        if (state == State.RECORDING || state == State.TRANSCRIBING) startBox.look()
         // Windows (including the keyboard) opened, closed, or focus moved. Re-check
         // after a short pause so a burst of events causes one update.
         scheduleVisibilityUpdate()
     }
     override fun onInterrupt() {}
+
+    @androidx.annotation.RequiresApi(33)
+    override fun onCreateInputMethod() = startBox.inputMethod()
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (state == State.RECORDING || state == State.TRANSCRIBING) startBox.screensRemade()
+    }
+
+    private fun takeStartBox() {
+        copiedWords = ""
+        startBox.begin()
+    }
 
     // --- Keyboard shortcut ---
 
@@ -910,6 +932,8 @@ class WhisperAccessibilityService : AccessibilityService() {
     private fun retry() {
         val rec = failed ?: run { reset("Nothing to retry."); return }
         failed = null
+        // The person chose where to send it again, so it goes where the cursor is now.
+        takeStartBox()
         state = State.TRANSCRIBING
         setAppearance(COLOR_BUSY)
         setBusy(true)
@@ -1076,6 +1100,8 @@ class WhisperAccessibilityService : AccessibilityService() {
                 }
             }
         }
+        // After the microphone started, so it never holds up the first words.
+        takeStartBox()
     }
 
     private fun stopMic(drained: (() -> Unit)? = null) {
@@ -1221,7 +1247,9 @@ class WhisperAccessibilityService : AccessibilityService() {
                     else HistoryStore.add(ctx, text, ElevenLabsLive.HISTORY_MODEL)
                 }
                 val typedOver = typeDraft(text, final = true)
-                if (!typedOver) injectText(text)
+                // Its guesses are already in the box the person left; typing the final words there would repeat them.
+                if (!typedOver && draft.isNotEmpty() && startBox.place() == StartBox.Place.ELSEWHERE) copyInstead(text)
+                else if (!typedOver) injectText(text)
                 draft = ""
                 draftOk = true
             }
@@ -1272,6 +1300,7 @@ class WhisperAccessibilityService : AccessibilityService() {
      */
     private fun typeDraft(text: String, final: Boolean): Boolean {
         if (android.os.Build.VERSION.SDK_INT < 33 || !draftOk) return false
+        if (startBox.place().let { it == StartBox.Place.ELSEWHERE || it == StartBox.Place.GONE }) return false
         val c = inputMethod?.currentInputConnection ?: return false
         val before = c.getSurroundingText(maxOf(draft.length, 1), 0, 0)?.let { s ->
             s.text.subSequence(0, s.selectionStart.coerceIn(0, s.text.length)).toString()
@@ -1456,17 +1485,28 @@ class WhisperAccessibilityService : AccessibilityService() {
      * other way, while pasting from Gboard worked. Without a keyboard connection (older Android,
      * or no box has the cursor) it sets the box's text directly, and only when no box accepts
      * that (for example, Termux's terminal) does it copy to the clipboard and paste, saying so.
+     *
+     * The words go only to the box the dictation started in ([StartBox]; Isaac, 2026-12-29), even
+     * if the cursor is in another one by now. If that box is gone, they are copied instead.
      */
     private fun injectText(text: String, stoppedNs: Long? = null) {
         fun inserted(method: String) = Analytics.track("text_inserted", mapOf("method" to method,
             "stop_to_text_ms" to (stoppedNs?.let { (System.nanoTime() - it) / 1_000_000 } ?: -1)))
-        if (typeLikeKeyboard(text)) {
+        val place = startBox.place()
+        if (place == StartBox.Place.GONE) {
+            Log.i(TAG, "The box the dictation started in is gone; copied")
+            inserted("box_gone")
+            copiedWords = if (copiedWords.isEmpty()) text else "$copiedWords $text"
+            copyInstead(copiedWords, "That text box is gone.")
+            return
+        }
+        if (place != StartBox.Place.ELSEWHERE && typeLikeKeyboard(text)) {
             Log.i(TAG, "Text typed like a keyboard")
             inserted("keyboard")
             return
         }
 
-        val candidates = findInjectionCandidates()
+        val candidates = startBox.node?.let { listOf(AccessibilityNodeInfo.obtain(it)) } ?: findInjectionCandidates()
         Log.i(TAG, "Injecting text into ${candidates.size} candidate node(s)")
 
         var typed = false
@@ -1517,14 +1557,14 @@ class WhisperAccessibilityService : AccessibilityService() {
         return true
     }
 
-    private fun copyInstead(text: String) {
+    private fun copyInstead(text: String, why: String = "Couldn't type here.") {
         (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
             .setPrimaryClip(ClipData.newPlainText("Word for Word", text))
-        showCopiedInstead()
+        showCopiedInstead(why)
     }
 
-    private fun showCopiedInstead() {
-        showFeedback("Couldn't type here. Copied to clipboard and saved to history", 3000)
+    private fun showCopiedInstead(why: String = "Couldn't type here.") {
+        showFeedback("$why Copied to clipboard and saved to history", 3000)
         showingPasteFailure = true
         handler.removeCallbacks(endPasteFailure)
         handler.postDelayed(endPasteFailure, 3000)
