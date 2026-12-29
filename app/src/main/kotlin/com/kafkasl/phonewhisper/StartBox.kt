@@ -21,6 +21,8 @@ import kotlin.concurrent.thread
  * Turning the phone makes most apps build their screen anew, so the box is a new one ([SameBox]). It is
  * looked for as soon as the old one is gone ([look], on every window or focus event), and the first screen
  * seen then decides: waiting until the words arrive would take another chat opened after the turn for it.
+ * Only a window with another width is believed to be the turned one. A change that keeps the width (dark mode,
+ * font size) looks the same as opening another chat, so if the box is gone after one, the words are copied.
  */
 class StartBox(private val service: AccessibilityService) {
     private val handler = android.os.Handler(service.mainLooper)
@@ -31,7 +33,7 @@ class StartBox(private val service: AccessibilityService) {
     var node: AccessibilityNodeInfo? = null
         private set
     private var id: BoxId? = null
-    /** Its window's width; a new width means the app kept its window through a turn. */
+    /** Its window's width, which a turn changes. */
     private var width: Int? = null
     /** Counts every box the keyboard connection started or finished with. */
     private var inputs = 0
@@ -105,7 +107,10 @@ class StartBox(private val service: AccessibilityService) {
         val root = try { service.rootInActiveWindow } catch (_: Exception) { null } ?: return
         // The turn itself can put Android's own windows in front for a moment.
         if (root.packageName?.toString() == "com.android.systemui") return
-        val again = remadeBox(root)
+        val again = remadeBox(root)?.takeIf { (box, _) ->
+            val now = windowWidth(box)
+            width != null && now != null && now != width
+        }
         Log.i(TAG, "The screen was made anew; the box is ${if (again == null) "not on it" else "there again"}")
         if (again == null) { remade = false; left = true; return }
         startInputs = null
